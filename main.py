@@ -13,6 +13,8 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFileDialo
 
 import lecteurs
 import moteur
+import reparation
+import systemes
 
 STYLE = """
 * { font-family: "Segoe UI Variable Text", "Segoe UI", "Noto Sans", sans-serif; font-size: 14px; color: #e6ebe9; }
@@ -22,6 +24,7 @@ QLabel#doux, QLabel#aide { color: #9fb0ac; }
 QLabel#vide { color: #9fb0ac; font-size: 15px; }
 QLabel#etape { font-size: 15px; font-weight: 600; }
 QFrame#panneau { background: #1b2225; border-radius: 10px; }
+QFrame#diagnostic { background: #2b2a1f; border: 1px solid #6b6235; border-radius: 10px; }
 QFrame#choix { background: #1b2225; border: 1px solid #2d383b; border-radius: 10px; }
 QFrame#choix[actif="true"] { border: 1px solid #4fc3a1; background: #1c2a29; }
 QRadioButton { font-weight: 600; spacing: 9px; background: transparent; }
@@ -58,11 +61,13 @@ QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
 QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 QToolTip { background: #22292c; color: #e6ebe9; border: 1px solid #374447; }
 """
-COULEURS = {moteur.BON: "#6fd6a5", moteur.PROBABLE: "#d9c07a", moteur.ABIME: "#ec8f80", moteur.ECRASE: "#ec8f80"}
+COULEURS = {moteur.BON: "#6fd6a5", moteur.PROBABLE: "#d9c07a", moteur.ABIME: "#ec8f80", moteur.ECRASE: "#ec8f80",
+            moteur.NON_LU: "#ec8f80"}
 AIDE_ETAT = {moteur.BON: "Le début et la structure du fichier sont corrects.",
              moteur.PROBABLE: "Ce fichier ne peut pas être vérifié avant la copie. Ouvre-le après la récupération.",
              moteur.ABIME: "Le contenu ne correspond plus au fichier d'origine.",
-             moteur.ECRASE: "Un autre fichier a été enregistré au même endroit."}
+             moteur.ECRASE: "Un autre fichier a été enregistré au même endroit.",
+             moteur.NON_LU: "Fichier compressé, chiffré ou resté en ligne : l'application ne sait pas le lire."}
 
 
 def taille_lisible(n):
@@ -135,11 +140,13 @@ class Fenetre(QMainWindow):
         super().__init__()
         self.setWindowTitle("RécupClé")
         self.resize(1080, 780)
-        self.setMinimumSize(820, 640)
+        self.setMinimumSize(1020, 640)
         self.elements, self.feuilles, self.tache = [], [], None
         self.dossiers = {}                       # chemin : ligne de l'arbre
         self.masques = set()                     # numéros des fichiers cachés par la recherche ou le filtre
         self.en_analyse = False
+        self.diag = None                         # (Diagnostic, source) de la dernière analyse d'un disque RAW
+        self.illisibles, self._vue = set(), None
         self.source = None                       # source des résultats affichés : (genre, chemin)
 
         page = QWidget()
@@ -148,7 +155,7 @@ class Fenetre(QMainWindow):
         v.setContentsMargins(24, 20, 24, 20)
         v.setSpacing(12)
         v.addWidget(self._texte("Récupérer les fichiers d'une clé USB", "titre"))
-        v.addWidget(self._texte("L'application lit la clé sans jamais rien y écrire.", "doux"))
+        v.addWidget(self._texte("L'analyse et la copie n'écrivent jamais rien sur la clé.", "doux"))
 
         # --- source
         h = QHBoxLayout()
@@ -157,10 +164,13 @@ class Fenetre(QMainWindow):
         self.b_actualiser = QPushButton("Actualiser")
         self.b_dossier = QPushButton("Dossier…")
         self.b_dossier.setToolTip("Choisir un dossier, par exemple une copie de FOUND.000")
-        self.b_image = QPushButton("Image disque…")
+        self.b_image = QPushButton("Ouvrir une image…")
         self.b_image.setToolTip("Choisir une copie complète de clé (.img, .dd, .bin)")
+        self.b_creer = QPushButton("Créer une image…")
+        self.b_creer.setToolTip("Copier toute la clé dans un fichier du PC, puis travailler sur cette copie.\n"
+                                "Conseillé si la clé est lente, se déconnecte ou affiche des erreurs.")
         h.addWidget(self.liste, 1)
-        for b in (self.b_actualiser, self.b_dossier, self.b_image):
+        for b in (self.b_actualiser, self.b_dossier, self.b_image, self.b_creer):
             h.addWidget(b)
         v.addLayout(h)
 
@@ -168,16 +178,29 @@ class Fenetre(QMainWindow):
         h = QHBoxLayout()
         h.setSpacing(12)
         self.r_rapide = self._choix(h, "Clé vide ou fichiers cachés",
-                                    "Fichiers .CHK créés par Windows, fichiers masqués par un virus. Rapide.")
+                                    "Fichiers .CHK ou masqués par un virus. Rapide.")
         self.r_profond = self._choix(h, "Fichiers supprimés ou clé formatée",
-                                     "Lit toute la clé, secteur par secteur. Plus long, demande les droits administrateur.")
+                                     "Lit toute la clé, secteur par secteur. Plus long.")
+        self.r_raw = self._choix(h, "Disque RAW ou illisible",
+                                 "Windows demande de formater. Retrouve les fichiers avec leurs noms.")
         groupe = QButtonGroup(self)
+        groupe.addButton(self.r_raw)
         groupe.addButton(self.r_rapide), groupe.addButton(self.r_profond)
         self.b_analyser = QPushButton("Analyser")
         self.b_analyser.setObjectName("principal")
-        self.b_analyser.setMinimumWidth(130)
+        self.b_analyser.setMinimumWidth(110)
         h.addWidget(self.b_analyser, 0, Qt.AlignVCenter)
         v.addLayout(h)
+
+        # --- diagnostic d'un disque RAW
+        self.zone_diag = QFrame()
+        self.zone_diag.setObjectName("diagnostic")
+        h = QHBoxLayout(self.zone_diag)
+        self.t_diag = self._texte("", "aide")
+        self.b_reparer = QPushButton("Réparer le disque…")
+        h.addWidget(self.t_diag, 1), h.addWidget(self.b_reparer)
+        self.zone_diag.hide()
+        v.addWidget(self.zone_diag)
 
         # --- résultats
         h = QHBoxLayout()
@@ -240,7 +263,10 @@ class Fenetre(QMainWindow):
         self.b_actualiser.clicked.connect(lambda: self.actualiser())
         self.b_dossier.clicked.connect(self.choisir_dossier)
         self.b_image.clicked.connect(self.choisir_image)
-        self.r_rapide.toggled.connect(self._maj_choix)
+        self.b_creer.clicked.connect(self.creer_image)
+        for r in (self.r_rapide, self.r_profond, self.r_raw):
+            r.toggled.connect(self._maj_choix)
+        self.b_reparer.clicked.connect(self.reparer)
         self.b_analyser.clicked.connect(self.analyser)
         self.b_annuler.clicked.connect(self.annuler)
         self.recherche.textChanged.connect(self.filtrer)
@@ -262,13 +288,15 @@ class Fenetre(QMainWindow):
         if lettre:
             self.r_profond.setChecked(True)
 
-    def reprendre(self, lettre):
-        """Lance l'analyse demandée avant la relance en administrateur."""
+    def reprendre(self, lettre, action=""):
+        """Reprend l'action demandée avant la relance en administrateur."""
         if self.liste.currentData() == ("disque", lettre) and lecteurs.est_admin():
-            self.analyser()
+            if action == "--raw":
+                self.r_raw.setChecked(True)
+            self.creer_image() if action == "--image" else self.analyser()
         else:
             self.vide.setText(f"La clé {lettre} n'est plus accessible. Rebranche-la, clique sur « Actualiser », "
-                              "puis sur « Analyser ».")
+                              "puis recommence.")
 
     # ---- construction
     def _texte(self, t, nom):
@@ -293,7 +321,7 @@ class Fenetre(QMainWindow):
         return r
 
     def _maj_choix(self):
-        for r in (self.r_rapide, self.r_profond):
+        for r in (self.r_rapide, self.r_profond, self.r_raw):
             r.cadre.setProperty("actif", r.isChecked())
             r.cadre.style().unpolish(r.cadre), r.cadre.style().polish(r.cadre)
 
@@ -304,10 +332,14 @@ class Fenetre(QMainWindow):
                   if self.liste.itemData(i) and self.liste.itemData(i)[0] != "disque"]
         self.liste.blockSignals(True)
         self.liste.clear()
+        self.illisibles.clear()
         for d in lecteurs.disques():
-            detail = (f"{taille_lisible(d.total - d.libre)} occupés sur {taille_lisible(d.total)}" if d.total
+            if d.systeme == "illisible":
+                self.illisibles.add(d.lettre)
+            detail = ("illisible par Windows" if d.systeme == "illisible" else
+                      f"{taille_lisible(d.total - d.libre)} occupés sur {taille_lisible(d.total)}" if d.total
                       else "contenu illisible par Windows")
-            self.liste.addItem(f"{d.nom} ({d.lettre})  ·  {d.systeme}  ·  {detail}", ("disque", d.lettre))
+            self.liste.addItem(f"{d.nom} ({d.lettre})  ·  {'RAW' if d.systeme == 'illisible' else d.systeme}  ·  {detail}", ("disque", d.lettre))
         for t, d in autres:
             self.liste.addItem(t, d)
         if not self.liste.count():
@@ -331,12 +363,19 @@ class Fenetre(QMainWindow):
         genre = s[0] if s else None
         self.r_rapide.setEnabled(libre and genre != "image")
         self.r_profond.setEnabled(libre and genre != "dossier")
-        if genre == "image":
+        self.r_raw.setEnabled(libre and genre != "dossier")
+        if s != self._vue:                       # nouvelle source : propose l'analyse la plus adaptée
+            self._vue = s
+            if genre == "disque" and s[1] in self.illisibles:
+                self.r_raw.setChecked(True)
+        if genre == "image" and self.r_rapide.isChecked():
             self.r_profond.setChecked(True)
         elif genre == "dossier":
             self.r_rapide.setChecked(True)
         self._maj_choix()
         self.b_analyser.setEnabled(libre and s is not None)
+        self.b_creer.setEnabled(libre and genre == "disque")
+        self.b_reparer.setEnabled(libre)
 
     def choisir_dossier(self):
         d = QFileDialog.getExistingDirectory(self, "Dossier à analyser")
@@ -368,6 +407,7 @@ class Fenetre(QMainWindow):
         self.en_analyse = True
         self.vide.setText("Analyse en cours…")
         self.pile.setCurrentIndex(0)
+        self.zone_diag.hide()
         self._lancer(travail, suite)
 
     def _occuper(self, oui):
@@ -375,7 +415,7 @@ class Fenetre(QMainWindow):
         self.b_annuler.setEnabled(True)
         self.t_prog.setText("Démarrage…")
         self.barre.setValue(0)
-        for w in (self.liste, self.b_actualiser, self.b_dossier, self.b_image, self.dest, self.b_dest, self.arbre,
+        for w in (self.liste, self.b_actualiser, self.b_dossier, self.b_image, self.b_creer, self.dest, self.b_dest, self.arbre,
                   self.b_tout, self.b_rien, self.recherche, self.filtre):
             w.setEnabled(not oui)
         self._maj_source()
@@ -390,6 +430,7 @@ class Fenetre(QMainWindow):
             self.en_analyse = False
             self.vide.setText("L'analyse n'est pas allée au bout. Clique sur « Analyser » pour recommencer.")
             self.pile.setCurrentIndex(1 if self.elements else 0)
+            self._maj_diag()
         self._occuper(False)
 
     def _progres(self, part, texte):
@@ -414,6 +455,69 @@ class Fenetre(QMainWindow):
                 self.tache.wait()
         e.accept()
 
+    def _admin_ok(self, lettre, *options):
+        """True si la clé peut être lue directement ; sinon propose de relancer l'application."""
+        if lecteurs.est_admin():
+            return True
+        if QMessageBox.question(self, "Droits administrateur",
+                                "Pour lire toute la clé, Windows demande les droits administrateur.\n\n"
+                                "Relancer l'application avec ces droits ?") == QMessageBox.Yes:
+            if lecteurs.relancer_admin("--cle", lettre, *options):
+                self.close()
+            else:
+                QMessageBox.information(self, "RécupClé", "Windows n'a pas accordé les droits. Rien n'a été lancé.")
+        return False
+
+    # ---- image de la clé
+    def creer_image(self):
+        s = self.liste.currentData()
+        if not s or s[0] != "disque" or not self._admin_ok(s[1], "--image"):
+            return
+        disques = {d.lettre: d for d in lecteurs.disques()}
+        nom = moteur.propre(disques[s[1]].nom if s[1] in disques else "") or "Clé USB"
+        dossier = self.dest.text().strip()
+        if not os.path.isdir(dossier):
+            dossier = os.path.dirname(dossier)
+        f, _ = QFileDialog.getSaveFileName(self, "Enregistrer l'image de la clé", os.path.join(
+            dossier, f"{nom} {time.strftime('%Y-%m-%d')}.img"), "Image disque (*.img)")
+        if not f:
+            return
+        f = os.path.normpath(f)
+        if not os.path.splitext(f)[1]:
+            f += ".img"
+            if os.path.exists(f) and QMessageBox.question(
+                    self, "RécupClé", f"{os.path.basename(f)} existe déjà. Le remplacer ?") != QMessageBox.Yes:
+                return
+        if moteur.risque_destination(s, f, []):
+            QMessageBox.warning(self, "RécupClé", "Enregistre l'image sur le PC, pas sur la clé : cela pourrait écraser "
+                                                  "les fichiers que tu veux récupérer.")
+            return
+        cible = disques.get(os.path.splitdrive(os.path.realpath(f))[0].upper())
+
+        def travail(p, a):
+            l = ouvrir(s)
+            try:
+                return moteur.creer_image(l, f, p, a, cible.systeme if cible else "")
+            finally:
+                l.fermer()
+
+        self._lancer(travail, self._image_creee)
+
+    def _image_creee(self, r):
+        self._ajouter("image", r["image"])
+        t = ["L'image de la clé est créée. Tu peux débrancher la clé et travailler sur cette copie."]
+        if r["illisibles"]:
+            t.append(f"{nombre(r['illisibles'], 'secteur')} illisible{'s' if r['illisibles'] > 1 else ''} : "
+                     "les fichiers à cet endroit seront abîmés. La clé est probablement en fin de vie, ne l'utilise plus.")
+        if r["interrompu"]:
+            t.append("Tu as arrêté le nouvel essai des zones illisibles. Le reste de la clé est bien copié.")
+        m = QMessageBox(QMessageBox.Information, "RécupClé", "\n\n".join(t), parent=self)
+        b = m.addButton("Analyser l'image", QMessageBox.AcceptRole)
+        m.addButton("Plus tard", QMessageBox.RejectRole)
+        m.exec()
+        if m.clickedButton() is b:
+            self.analyser()
+
     # ---- analyse
     def analyser(self):
         s = self.liste.currentData()
@@ -424,30 +528,71 @@ class Fenetre(QMainWindow):
             racine = chemin + "\\" if genre == "disque" else chemin
             self._lancer_analyse(lambda p, a: moteur.analyse_rapide(racine, p, a), lambda r: self._resultats(r, s, False))
             return
-        if genre == "disque" and not lecteurs.est_admin():
-            if QMessageBox.question(self, "Droits administrateur",
-                                    "Pour lire toute la clé, Windows demande les droits administrateur.\n\n"
-                                    "Relancer l'application avec ces droits ?") == QMessageBox.Yes:
-                if lecteurs.relancer_admin("--cle", chemin):
-                    self.close()
-                else:
-                    QMessageBox.information(self, "RécupClé", "Windows n'a pas accordé les droits. L'analyse n'a pas été lancée.")
+        raw = self.r_raw.isChecked()
+        if genre == "disque" and not self._admin_ok(chemin, *(["--raw"] if raw else [])):
             return
 
         def travail(p, a):
             l = ouvrir(s)
             try:
-                return moteur.analyse_profonde(l, p, a), l.illisibles
+                r = systemes.explorer(l, p, a) if raw else (moteur.analyse_profonde(l, p, a), None)
+                return *r, l.illisibles
             finally:
                 l.fermer()
 
-        self._lancer_analyse(travail, lambda r: self._resultats(r[0], s, True, r[1]))
+        self._lancer_analyse(travail, lambda r: self._resultats(r[0], s, True, r[2], r[1]))
 
-    def _resultats(self, elements, source, profond, illisibles=0):
-        self.source = source
+    def _maj_diag(self):
+        self.zone_diag.setVisible(self.diag is not None)
+        if self.diag:
+            d, source = self.diag
+            self.t_diag.setText(d.message)
+            self.b_reparer.setVisible(bool(d.reparation) and source[0] == "disque")
+
+    def reparer(self):
+        d, source = self.diag
+        lettre, dossier = source[1], self.dest.text().strip()
+        if not os.path.isabs(dossier) or moteur.risque_destination(source, dossier, []):
+            QMessageBox.information(self, "RécupClé", "Choisis d'abord un dossier de destination sur le PC : les secteurs "
+                                                      "d'origine y seront sauvegardés.")
+            return
+        if QMessageBox.warning(
+                self, "Réparer le disque",
+                f"La réparation écrit sur le disque {lettre} : elle remplace son secteur de démarrage par la copie de "
+                f"secours ({d.systeme}). Les fichiers ne sont pas touchés, mais aucune réparation n'est sans risque.\n\n"
+                "As-tu déjà récupéré tes fichiers importants, ou créé une image du disque ?\n\n"
+                "Réparer maintenant ?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        sauvegarde = os.path.join(dossier, f"Secteurs d'origine {lettre[0]} {time.strftime('%Y-%m-%d %Hh%Mm%S')}.bin")
+
+        def travail(p, _a):
+            p(None, "Réparation du disque. Ne le débranche pas.")
+            e = reparation.EcrivainVolume(lettre)
+            try:
+                return reparation.reparer(e, d, sauvegarde)
+            finally:
+                e.fermer()
+
+        self._lancer(travail, lambda systeme: self._repare(lettre, systeme, sauvegarde))
+        self.b_annuler.setEnabled(False)         # quelques secteurs : rien à interrompre au milieu
+
+    def _repare(self, lettre, systeme, sauvegarde):
+        self.diag = None
+        self._maj_diag()
+        self.actualiser()
+        QMessageBox.information(
+            self, "RécupClé", f"Le secteur de démarrage {systeme} du disque {lettre} est réparé et contrôlé.\n\n"
+            "Débranche le disque, rebranche-le, puis ouvre-le dans Windows. S'il est encore illisible, d'autres parties "
+            f"sont abîmées : récupère tes fichiers, puis formate-le.\n\nSecteurs d'origine gardés dans :\n{sauvegarde}")
+
+    def _resultats(self, elements, source, profond, illisibles=0, diag=None):
+        self.source, self.diag = source, (diag, source) if diag else None
+        self._maj_diag()
         self.montrer(elements)
         if not elements:
             self.vide.setText(
+                "Aucun fichier trouvé dans les dossiers de ce disque.\n\nEssaie l'analyse « Fichiers supprimés ou clé "
+                "formatée »." if diag else
                 "Aucun fichier récupérable trouvé.\n\nSi la clé a subi un formatage complet (et non rapide), "
                 "son contenu a été effacé pour de bon." if profond else
                 "Aucun fichier .CHK ni fichier masqué trouvé.\n\nSi les fichiers ont été supprimés ou la clé formatée, "
@@ -602,7 +747,7 @@ class Fenetre(QMainWindow):
             return
 
         def travail(p, a):
-            l = ouvrir(src) if any(e.source[0] == "brut" for e in s) else None
+            l = ouvrir(src) if any(e.source[0] in ("brut", "morceaux") for e in s) else None
             try:
                 return moteur.recuperer(s, d, l, p, a)
             finally:
@@ -653,7 +798,7 @@ def main():
     f = Fenetre(lettre)
     f.show()
     if lettre:
-        QTimer.singleShot(0, lambda: f.reprendre(lettre))
+        QTimer.singleShot(0, lambda: f.reprendre(lettre, next((x for x in ("--image", "--raw") if x in a), "")))
     sys.exit(app.exec())
 
 

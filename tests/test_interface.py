@@ -1,6 +1,7 @@
 """Tests de l'interface, sans fenêtre visible ni vraie clé."""
 import os
 import sys
+import tempfile
 import time
 import unittest
 from unittest import mock
@@ -8,10 +9,12 @@ from unittest import mock
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
 import lecteurs  # noqa: E402
 import main  # noqa: E402
 import moteur as m  # noqa: E402
+import reparation  # noqa: E402
+import systemes  # noqa: E402
 
 app = QApplication.instance() or QApplication([])
 
@@ -100,6 +103,82 @@ class Interface(unittest.TestCase):
             f.analyser()
             self.attendre()
         self.assertEqual(self.noms(), {"neuf.pdf"})
+
+    def test_creer_image(self):
+        f = self.f
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        source, cible = os.path.join(t.name, "source"), os.path.join(t.name, "copie.img")
+        with open(source, "wb") as h:
+            h.write(os.urandom(5000))
+        self.assertTrue(f.b_creer.isEnabled())
+        with mock.patch.object(main, "ouvrir", lambda _s: m.LecteurFichier(source)), \
+             mock.patch.object(QMessageBox, "exec") as message, \
+             mock.patch.object(QFileDialog, "getSaveFileName") as choix:
+            choix.return_value = ("E:\\copie.img", "")            # sur la clé elle-même : refus
+            f.creer_image()
+            self.assertIsNone(f.tache)
+            QMessageBox.warning.assert_called_once()
+            self.assertIn("CLE ", choix.call_args[0][2])
+            choix.return_value = (cible[:-4], "")                 # extension ajoutée
+            f.creer_image()
+            self.assertFalse(f.b_creer.isEnabled())
+            self.attendre()
+            message.assert_called_once()
+        with open(source, "rb") as a, open(cible, "rb") as b:
+            self.assertEqual(a.read(), b.read())
+        self.assertEqual(f.liste.currentData(), ("image", cible))
+        self.assertTrue(f.r_profond.isChecked())
+        self.assertFalse(f.b_creer.isEnabled())
+
+    def test_creer_image_sans_droits(self):
+        with mock.patch.object(lecteurs, "est_admin", lambda: False), \
+             mock.patch.object(lecteurs, "relancer_admin", return_value=True) as relance, \
+             mock.patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            self.f.creer_image()
+            relance.assert_called_once_with("--cle", "E:", "--image")
+        with mock.patch.object(self.f, "creer_image") as creer:
+            self.f.reprendre("E:", "--image")
+            creer.assert_called_once()
+
+    def test_disque_raw(self):
+        f = self.f
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        f.dest.setText(t.name)
+        cle = lecteurs.Disque("G:", "Disque", "illisible", 0, 0, False)
+        with mock.patch.object(lecteurs, "disques", lambda: [cle]):
+            f.actualiser()
+        self.assertTrue(f.r_raw.isChecked())           # proposé d'office
+        self.assertIn("RAW", f.liste.currentText())
+        f.r_profond.setChecked(True)
+        f._maj_source()
+        self.assertTrue(f.r_profond.isChecked())       # le choix de l'utilisateur est respecté
+        f.r_raw.setChecked(True)
+        diag = systemes.Diagnostic("NTFS", "abîmé", ((0, b"x"),))
+        with mock.patch.object(main, "ouvrir", lambda _s: mock.Mock(illisibles=0)), \
+             mock.patch.object(systemes, "explorer", lambda *_: ([element("D/a.pdf")], diag)):
+            f.analyser()
+            self.assertTrue(f.zone_diag.isHidden())
+            self.attendre()
+        self.assertFalse(f.zone_diag.isHidden() or f.b_reparer.isHidden())
+        with mock.patch.object(reparation, "EcrivainVolume") as ecrivain, \
+             mock.patch.object(reparation, "reparer", return_value="NTFS") as reparer, \
+             mock.patch.object(QMessageBox, "information"):
+            QMessageBox.warning.return_value = QMessageBox.No
+            f.reparer()
+            ecrivain.assert_not_called()
+            f.dest.setText("G:\\sauvegarde")          # la sauvegarde ne va jamais sur le disque réparé
+            QMessageBox.warning.return_value = QMessageBox.Yes
+            f.reparer()
+            ecrivain.assert_not_called()
+            f.dest.setText(t.name)
+            f.reparer()
+            self.attendre()
+            ecrivain.assert_called_once_with("G:")
+            self.assertEqual(reparer.call_args[0][1], diag)
+            ecrivain.return_value.fermer.assert_called_once()
+        self.assertTrue(f.zone_diag.isHidden())
 
     def test_reprise_apres_relance_admin(self):
         f = main.Fenetre("E:")

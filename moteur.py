@@ -26,7 +26,7 @@ ZIPS = {"docx", "xlsx", "pptx", "docm", "xlsm", "pptm", "dotx", "xltx", "potx", 
         "odt", "ods", "odp", "odg", "zip", "epub", "apk", "jar"}
 OLES = {"doc", "xls", "ppt", "dot", "xlt", "pot", "pps", "msg", "pub", "msi"}
 VIDEOS = {"mp4", "m4a", "m4v", "mov", "3gp"}
-BON, PROBABLE, ABIME, ECRASE = "Bon", "Non vérifié", "Abîmé", "Écrasé"
+BON, PROBABLE, ABIME, ECRASE, NON_LU = "Bon", "Non vérifié", "Abîmé", "Écrasé", "Non lisible"
 
 
 class Annule(Exception):
@@ -43,7 +43,7 @@ class Element:
     taille: int
     etat: str
     origine: str
-    source: tuple               # ("fichier", chemin) ou ("brut", position)
+    source: tuple               # ("fichier", chemin), ("brut", position) ou voir lire_source
     date: float | None = None
     suspect: bool = False
 
@@ -155,6 +155,7 @@ class LecteurFichier(Lecteur):
 
 class LecteurVolume(Lecteur):
     """Volume Windows (« E: ») ouvert avec le seul droit de lecture."""
+    ACCES = 0x80000000                           # GENERIC_READ
 
     def __init__(self, lettre: str):
         import ctypes
@@ -171,8 +172,8 @@ class LecteurVolume(Lecteur):
                                       ctypes.POINTER(w.DWORD), w.LPVOID]
         k.DeviceIoControl.restype = w.BOOL
         k.CloseHandle.argtypes = [w.HANDLE]
-        GENERIC_READ, PARTAGE, OUVRIR = 0x80000000, 0x3, 3
-        self._h = k.CreateFileW("\\\\.\\" + lettre[0] + ":", GENERIC_READ, PARTAGE, None, OUVRIR, 0, None)
+        PARTAGE, OUVRIR = 0x3, 3
+        self._h = k.CreateFileW("\\\\.\\" + lettre[0] + ":", self.ACCES, PARTAGE, None, OUVRIR, 0, None)
         if self._h in (None, ctypes.c_void_p(-1).value):
             code = ctypes.get_last_error()
             self._h = None
@@ -181,6 +182,9 @@ class LecteurVolume(Lecteur):
                                   "Relance l'application en tant qu'administrateur.")
             raise ErreurRecup(f"Impossible d'ouvrir la clé (erreur Windows {code}).")
         t, lu = ctypes.c_longlong(0), w.DWORD(0)
+        # Autorise la lecture des derniers secteurs, hors du système de fichiers. Sans effet si refusé.
+        FSCTL_ALLOW_EXTENDED_DASD_IO = 0x90083
+        k.DeviceIoControl(self._h, FSCTL_ALLOW_EXTENDED_DASD_IO, None, 0, None, 0, ctypes.byref(lu), None)
         IOCTL_DISK_GET_LENGTH_INFO = 0x7405C
         if not k.DeviceIoControl(self._h, IOCTL_DISK_GET_LENGTH_INFO, None, 0, ctypes.byref(t), 8,
                                  ctypes.byref(lu), None) or t.value <= 0:
@@ -766,8 +770,8 @@ def analyse_rapide(dossier: str, prog=_rien, annule=lambda: False) -> list[Eleme
 class Fat:
     """Structure FAT16/FAT32 actuelle de la clé, si elle est lisible."""
 
-    def __init__(self, l: Lecteur):
-        b = l.lire(0, 512)
+    def __init__(self, l: Lecteur, pos: int = 0):
+        b = self.boot = l.lire(pos, 512)         # pos : copie de secours du secteur de démarrage
         if len(b) < 512 or b[510:512] != b"\x55\xaa" or b[3:8] in (b"EXFAT", b"NTFS "):
             raise ValueError
         oct_s, sec_g, res, nf, nr, t16, _, f16 = struct.unpack("<HBHBHHBH", b[11:24])
@@ -775,14 +779,19 @@ class Fat:
         if oct_s not in (512, 1024, 2048, 4096) or not sec_g or sec_g & sec_g - 1 or not res or not 1 <= nf <= 2:
             raise ValueError
         total, fs = t16 or t32, f16 or f32
-        self.g = oct_s * sec_g
+        self.g, self.secteur, self.total = oct_s * sec_g, oct_s, total * oct_s
         zone = (res + nf * fs) * oct_s
         self.donnees = zone + (nr * 32 + oct_s - 1) // oct_s * oct_s
         self.nb = (total * oct_s - self.donnees) // self.g
         if self.nb < 4085 or not fs:
             raise ValueError
         self.f32 = f16 == 0
-        brut = l.lire(res * oct_s, min(fs * oct_s, (self.nb + 2) * (4 if self.f32 else 2)))
+        for i in range(nf):                      # la seconde table sert si la première est abîmée
+            if l.lire((res + i * fs) * oct_s, 1) >= b"\xf0":
+                break
+        else:
+            i = 0
+        brut = l.lire((res + i * fs) * oct_s, min(fs * oct_s, (self.nb + 2) * (4 if self.f32 else 2)))
         self.fat = array.array("I" if self.f32 else "H", brut[:len(brut) // 4 * 4])
         if sys.byteorder == "big":
             self.fat.byteswap()
@@ -1090,8 +1099,106 @@ def controler(chemin: str, ext: str) -> str:
         l.fermer()
 
 
+def lire_source(l: Lecteur | None, source: tuple, pos: int, n: int) -> bytes:
+    """Lit une partie d'un élément sans fichier Windows : position, octets, ou suite de morceaux."""
+    genre, v = source
+    if genre == "octets":
+        return v[pos:pos + n]
+    if genre == "brut":
+        return l.lire(v + pos, n)
+    res = []
+    for p, lg in v:                              # ("morceaux", ((position ou None pour des zéros, longueur), …))
+        if pos >= lg:
+            pos -= lg
+            continue
+        k = min(n, lg - pos)
+        d = bytes(k) if p is None else l.lire(p + pos, k)
+        res.append(d)
+        n -= k
+        if len(d) < k or not n:
+            break
+        pos = 0
+    return b"".join(res)
+
+
 def _disque_plein(err: OSError) -> bool:
     return err.errno == errno.ENOSPC or getattr(err, "winerror", None) == 112
+
+
+def _supprimer(chemin):
+    try:
+        os.remove(chemin)
+    except OSError:
+        pass
+
+
+def _go(n) -> str:
+    return f"{n / 2**30:.2f}".replace(".", ",")
+
+
+def creer_image(l: Lecteur, cible: str, prog=_rien, annule=lambda: False, systeme: str = "") -> dict:
+    """Copie toute la clé dans un fichier image.
+
+    Les zones saines d'abord, les zones illisibles ensuite : une clé en fin de vie peut lâcher à tout
+    moment. Annuler pendant le second passage garde l'image. systeme : format du disque de destination.
+    """
+    pas, petit = 1 << 20, 1 << 16
+    if systeme.upper() in ("FAT", "FAT32") and l.taille >= 1 << 32:
+        raise ErreurRecup("Le disque de destination est en FAT32 : il n'accepte pas de fichier de plus de 4 Go. "
+                          "Choisis un autre disque.")
+    if shutil.disk_usage(os.path.dirname(os.path.abspath(cible))).free < l.taille + (50 << 20):
+        raise ErreurRecup(f"Il n'y a pas assez de place : l'image demande {_go(l.taille)} Go libres.")
+    partiel, rates, interrompu, pos = _long(cible) + ".part", [], False, 0
+    try:
+        with open(partiel, "wb") as s:
+            try:
+                while pos < l.taille:
+                    if annule():
+                        raise Annule
+                    prog(pos / l.taille * .95, f"Copie de la clé : {_go(pos)} Go sur {_go(l.taille)} Go")
+                    n = min(pas, l.taille - pos)
+                    try:
+                        d = l._lire(pos, n)
+                    except OSError:
+                        d = b""
+                    if len(d) != n:
+                        rates.append((pos, n))
+                        d = bytes(n)
+                    s.write(d)
+                    pos += n
+                morceaux = [(p, min(petit, a + n - p)) for a, n in rates for p in range(a, a + n, petit)]
+                for i, (p, n) in enumerate(morceaux):
+                    if annule():
+                        interrompu = True
+                        l.illisibles += sum(-(-x // SECTEUR) for _, x in morceaux[i:])
+                        break
+                    prog(.95 + .05 * i / len(morceaux),
+                         f"Nouvel essai des zones illisibles ({i + 1}/{len(morceaux)}). Annuler garde l'image.")
+                    d = l.bloc(p, n)
+                    s.seek(p)
+                    s.write(d)
+            except ErreurRecup as err:           # clé débranchée ou morte : on garde ce qui a été lu
+                if not pos:
+                    raise
+                s.close()
+                base, ext = os.path.splitext(cible)
+                reste, k = f"{base} (incomplète){ext}", 2
+                while os.path.exists(_long(reste)):
+                    reste, k = f"{base} (incomplète {k}){ext}", k + 1
+                os.replace(partiel, _long(reste))
+                raise ErreurRecup(f"{err}\n\nLe début de la clé ({_go(pos)} Go sur {_go(l.taille)} Go) est enregistré "
+                                  f"et peut être analysé :\n{reste}") from err
+        os.replace(partiel, _long(cible))
+    except OSError as err:
+        _supprimer(partiel)
+        if _disque_plein(err):
+            raise ErreurRecup("Le disque de destination est plein.") from err
+        raise
+    except BaseException:
+        _supprimer(partiel)
+        raise
+    prog(1, "Image terminée")
+    return {"image": cible, "illisibles": l.illisibles, "interrompu": interrompu}
 
 
 def _ecrire_rapport(racine, lignes):
@@ -1126,6 +1233,8 @@ def recuperer(elements, destination: str, lecteur: Lecteur | None = None, prog=_
             pris.add(rel.lower())
             cible = _long(os.path.join(racine, *rel.split("/")))
             try:
+                if e.source[0] == "impossible":
+                    raise OSError(0, e.source[1])
                 os.makedirs(os.path.dirname(cible), exist_ok=True)
                 h = open(e.source[1], "rb") if e.source[0] == "fichier" else None
                 try:
@@ -1135,7 +1244,7 @@ def recuperer(elements, destination: str, lecteur: Lecteur | None = None, prog=_
                             if annule():
                                 raise Annule
                             q = min(1 << 20, e.taille - ecrit)
-                            d = h.read(q) if h else lecteur.lire(e.source[1] + ecrit, q)
+                            d = h.read(q) if h else lire_source(lecteur, e.source, ecrit, q)
                             if not d:
                                 break
                             s.write(d)
@@ -1157,10 +1266,7 @@ def recuperer(elements, destination: str, lecteur: Lecteur | None = None, prog=_
                 detail = "copie incomplète" if ecrit < e.taille else ""
             except OSError as err:
                 if _disque_plein(err):
-                    try:                         # fichier incomplet ; libère aussi la place du rapport
-                        os.remove(cible)
-                    except OSError:
-                        pass
+                    _supprimer(cible)            # fichier incomplet ; libère aussi la place du rapport
                     raise ErreurRecup("Le disque de destination est plein.") from err
                 etat, detail = "Échec", str(err.strerror or err)
             bilan[etat] += 1

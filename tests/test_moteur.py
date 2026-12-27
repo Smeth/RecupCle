@@ -132,6 +132,72 @@ class Rapide(Base):
         self.assertEqual([e.chemin for e in m.analyse_rapide(self.t.name)], ["Contenu des dossiers invisibles/cv.pdf"])
 
 
+class Image(Base):
+    PAS = 1 << 20
+
+    def lecteur(self, mauvais=(), capricieux=(), mort=None):
+        """Fausse clé de 3 Mo et quelques ; mauvais : positions toujours illisibles, capricieux : au premier essai."""
+        d = os.urandom(3 * self.PAS + 1536)
+        rates = set(capricieux)
+
+        class L(m.Lecteur):
+            def _lire(self, p, n):
+                if mort is not None and p + n > mort:
+                    raise m.ErreurRecup("La clé a été débranchée pendant la lecture.")
+                if any(p <= x < p + n for x in mauvais):
+                    raise OSError
+                for x in list(rates):
+                    if p <= x < p + n:
+                        rates.discard(x)
+                        raise OSError
+                return d[p:p + n]
+        self.cible = os.path.join(self.t.name, "clé.img")
+        return L(len(d)), d
+
+    def lire(self, nom="clé.img"):
+        with open(os.path.join(self.t.name, nom), "rb") as f:
+            return f.read()
+
+    def test_copie_identique(self):
+        l, d = self.lecteur(capricieux=[self.PAS + 5])
+        r = m.creer_image(l, self.cible)
+        self.assertEqual((self.lire() == d, r["illisibles"], os.listdir(self.t.name)), (True, 0, ["clé.img"]))
+
+    def test_secteur_illisible(self):
+        l, d = self.lecteur(mauvais=[self.PAS + 512])
+        r = m.creer_image(l, self.cible)
+        attendu = d[:self.PAS + 512] + bytes(512) + d[self.PAS + 1024:]
+        self.assertEqual((self.lire() == attendu, r["illisibles"], r["interrompu"]), (True, 1, False))
+
+    def test_annulation(self):
+        l, d = self.lecteur(mauvais=[5])
+        with self.assertRaises(m.Annule):
+            m.creer_image(l, self.cible, annule=lambda: True)
+        self.assertEqual(os.listdir(self.t.name), [])
+        etape = []                                 # pendant le second passage, l'image est gardée
+        r = m.creer_image(l, self.cible, lambda p, t: etape.append(p), lambda: bool(etape) and etape[-1] >= .7)
+        self.assertEqual((r["interrompu"], r["illisibles"]), (True, 2048))
+        self.assertTrue(self.lire() == bytes(self.PAS) + d[self.PAS:])
+
+    def test_cle_debranchee(self):
+        l, d = self.lecteur(mort=2 * self.PAS)
+        for nom in ("clé (incomplète).img", "clé (incomplète 2).img"):
+            with self.assertRaisesRegex(m.ErreurRecup, "débranchée"):
+                m.creer_image(l, self.cible)
+            self.assertTrue(self.lire(nom) == d[:2 * self.PAS])
+        self.assertEqual(len(os.listdir(self.t.name)), 2)
+
+    def test_destination_impossible(self):
+        l, _ = self.lecteur()
+        with mock.patch.object(m.shutil, "disk_usage", return_value=mock.Mock(free=1000)), \
+             self.assertRaisesRegex(m.ErreurRecup, "pas assez de place"):
+            m.creer_image(l, self.cible)
+        l.taille = 1 << 32
+        with self.assertRaisesRegex(m.ErreurRecup, "FAT32"):
+            m.creer_image(l, self.cible, systeme="FAT32")
+        self.assertEqual(os.listdir(self.t.name), [])
+
+
 class Copie(Base):
     def test_abime_doublon_annulation(self):
         s = os.path.join(self.t.name, "s")

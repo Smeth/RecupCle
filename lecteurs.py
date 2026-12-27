@@ -37,6 +37,8 @@ def disques() -> list[Disque]:
         lisible = k.GetVolumeInformationW(lettre + "\\", nom, 261, None, None, None, fs, 261)
         total, libre = ctypes.c_ulonglong(0), ctypes.c_ulonglong(0)
         k.GetDiskFreeSpaceExW(lettre + "\\", None, ctypes.byref(total), ctypes.byref(libre))
+        if fs.value.upper() == "RAW":
+            lisible = 0
         res.append(Disque(lettre, nom.value or ("Clé USB" if genre == 2 else "Disque"),
                           fs.value if lisible else "illisible", total.value, libre.value, genre == 2))
     return sorted(res, key=lambda d: (not d.amovible, d.lettre))

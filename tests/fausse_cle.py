@@ -43,7 +43,7 @@ class Cle:
         self.fs = ((grappes + 2) * 4 + 511) // 512
         self.donnees = (reserve + 2 * self.fs) * 512
         self.img = bytearray(self.donnees + grappes * g)
-        self.fat = [0] * (grappes + 2)
+        self.fat = [0x0FFFFFF8, 0x0FFFFFFF] + [0] * grappes
         self.prochaine = 2
         self._boot()
         self.racine = self._allouer(1)[0]
@@ -56,7 +56,8 @@ class Cle:
         struct.pack_into("<II", b, 32, len(self.img) // 512, self.fs)
         struct.pack_into("<I", b, 44, 2)
         b[82:90], b[510:512] = b"FAT32   ", b"\x55\xaa"
-        self.img[:512] = b
+        struct.pack_into("<HH", b, 48, 1, 6)
+        self.img[:512] = self.img[6 * 512:7 * 512] = b
 
     def pos(self, c):
         return self.donnees + (c - 2) * self.g
@@ -118,7 +119,7 @@ class Cle:
 
     def formater(self):
         """Formatage rapide : table et dossier racine remis à zéro, données intactes."""
-        self.fat = [0] * len(self.fat)
+        self.fat = [0x0FFFFFF8, 0x0FFFFFFF] + [0] * (len(self.fat) - 2)
         self.fat[2] = 0x0FFFFFFF
         self.img[self.pos(2):self.pos(2) + self.g] = bytes(self.g)
 
