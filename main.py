@@ -4,12 +4,12 @@ import sys
 import time
 import traceback
 
-from PySide6.QtCore import QStandardPaths, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QPalette
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFileDialog, QFrame, QHBoxLayout,
-                               QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar,
-                               QPushButton, QRadioButton, QStackedWidget, QTreeWidget, QTreeWidgetItem,
-                               QVBoxLayout, QWidget)
+from PySide6.QtCore import QBuffer, QByteArray, QRectF, QSize, QStandardPaths, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImage, QImageReader, QPainter, QPalette, QPixmap
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+                               QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar,
+                               QPushButton, QRadioButton, QScrollArea, QSplitter, QStackedWidget, QTreeWidget,
+                               QTreeWidgetItem, QVBoxLayout, QWidget)
 
 import lecteurs
 import moteur
@@ -25,6 +25,26 @@ QLabel#vide { color: #9fb0ac; font-size: 15px; }
 QLabel#etape { font-size: 15px; font-weight: 600; }
 QFrame#panneau { background: #1b2225; border-radius: 10px; }
 QFrame#diagnostic { background: #2b2a1f; border: 1px solid #6b6235; border-radius: 10px; }
+QScrollArea, QWidget#page { background: transparent; border: 0; }
+QLabel#question { font-size: 17px; font-weight: 600; }
+QLabel#nom { font-size: 15px; font-weight: 600; }
+QLabel#alerte { color: #d9c07a; }
+QLabel#image { background: #14191b; border-radius: 6px; color: #9fb0ac; }
+QFrame#attente { border: 1px dashed #46575a; border-radius: 10px; }
+QPushButton#plat { background: transparent; border: 1px solid transparent; color: #7fd6bd; padding: 6px 8px; }
+QPushButton#plat:hover { color: #a9ecd9; }
+QPushButton#plat:focus { border: 1px solid #4fc3a1; }
+QPushButton#plat:disabled { color: #6c7a77; }
+QPushButton#plat::menu-indicator { width: 0; }
+QPushButton#famille { border-radius: 16px; padding: 6px 14px; background: transparent; }
+QPushButton#famille:hover { background: #283235; }
+QPushButton#famille:checked { background: #234a40; border-color: #4fc3a1; }
+QProgressBar#jauge { max-height: 6px; min-height: 6px; border-radius: 3px; background: #2d383b; }
+QProgressBar#jauge::chunk { background: #7f928e; border-radius: 3px; }
+QMenu { background: #22292c; border: 1px solid #374447; padding: 4px; }
+QMenu::item { padding: 7px 18px; border-radius: 5px; }
+QMenu::item:selected { background: #2f5a4e; }
+QSplitter::handle { background: transparent; }
 QFrame#choix { background: #1b2225; border: 1px solid #2d383b; border-radius: 10px; }
 QFrame#choix[actif="true"] { border: 1px solid #4fc3a1; background: #1c2a29; }
 QRadioButton { font-weight: 600; spacing: 9px; background: transparent; }
@@ -70,6 +90,18 @@ AIDE_ETAT = {moteur.BON: "Le début et la structure du fichier sont corrects.",
              moteur.NON_LU: "Fichier compressé, chiffré ou resté en ligne : l'application ne sait pas le lire."}
 
 
+FAMILLES = {
+    "Photos": "jpg jpeg jfif png gif webp bmp heic heif tif tiff raw cr2 cr3 nef arw dng psd svg",
+    "Documents": "pdf doc docx docm dot dotx xls xlsx xlsm xlt xltx ppt pptx pptm pps ppsx pot potx odt ods odp odg "
+                 "rtf txt csv md epub msg pub",
+    "Vidéos": "mp4 mov avi mkv 3gp m4v wmv mts m2ts webm mpg mpeg flv",
+    "Musique": "mp3 wav m4a flac ogg opus aac wma",
+}
+FAMILLE = {x: f for f, l in FAMILLES.items() for x in l.split()}
+IMAGES = {"jpg", "jpeg", "jfif", "png", "gif", "webp", "bmp"}
+TEXTES = {"txt", "csv", "md", "log", "ini", "json", "xml"}
+
+
 def taille_lisible(n):
     for u in ("octets", "Ko", "Mo", "Go"):
         if n < 1024 or u == "Go":
@@ -84,6 +116,65 @@ def date_lisible(d):
 
 def nombre(n, mot):
     return f"{n:,} {mot}{'s' if n > 1 else ''}".replace(",", "\u202f")
+
+
+def duree_lisible(s):
+    if s < 60:
+        return "moins d'une minute"
+    m = round(s / 60)
+    return f"environ {m} min" if m < 60 else f"environ {m // 60} h {m % 60:02d}"
+
+
+class Apercu(QThread):
+    """Lit le début d'un fichier trouvé, sans bloquer la fenêtre si la clé est lente."""
+    pret = Signal(int, object)
+    COTE, MAXI = 640, 60 << 20
+
+    def __init__(self, jeton, element, source, parent=None):
+        super().__init__(parent)
+        self.jeton, self.element, self.source = jeton, element, source
+
+    def lire(self):
+        e, image = self.element, self.element.ext in IMAGES
+        if e.suspect or not e.taille or e.source[0] == "impossible" or not (image or e.ext in TEXTES) or \
+                (image and e.taille > self.MAXI):
+            return None
+        n = e.taille if image else min(e.taille, 3000)
+        if e.source[0] == "fichier":
+            with open(e.source[1], "rb") as h:
+                d = h.read(n)
+        elif e.source[0] == "octets":
+            d = e.source[1][:n]
+        else:
+            l = ouvrir(self.source)
+            try:
+                d = moteur.lire_source(l, e.source, 0, n)
+            finally:
+                l.fermer()
+        if not image:
+            for codage in ("utf-16" if d[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig", "cp1252"):
+                try:
+                    return d.decode(codage, "strict" if n == e.taille else "ignore")
+                except UnicodeDecodeError:
+                    pass
+            return None
+        octets = QByteArray(d)
+        tampon = QBuffer(octets)
+        tampon.open(QBuffer.ReadOnly)
+        lecteur = QImageReader(tampon)
+        lecteur.setAutoTransform(True)
+        t = lecteur.size()
+        if t.isValid() and max(t.width(), t.height()) > self.COTE:
+            lecteur.setScaledSize(t.scaled(QSize(self.COTE, self.COTE), Qt.KeepAspectRatio))
+        i = lecteur.read()
+        return None if i.isNull() else i
+
+    def run(self):
+        try:
+            r = self.lire()
+        except Exception:                        # un aperçu impossible n'est pas une panne
+            r = None
+        self.pret.emit(self.jeton, r)
 
 
 class Tache(QThread):
@@ -125,7 +216,7 @@ class Ligne(QTreeWidgetItem):
     def __init__(self, textes, taille=0, date=0):
         super().__init__(textes)
         t = [x.lower() for x in textes] + [""] * (5 - len(textes))
-        self.dossier = len(textes) == 1
+        self.dossier, self.numero = len(textes) == 1, None
         self.cles = (t[0], taille, t[2], date, t[4])
 
     def __lt__(self, autre):
@@ -136,60 +227,170 @@ class Ligne(QTreeWidgetItem):
 
 
 class Fenetre(QMainWindow):
+    """Deux écrans : choisir le disque et le problème, puis trier et récupérer les fichiers."""
+
     def __init__(self, lettre=None):
         super().__init__()
         self.setWindowTitle("RécupClé")
         self.resize(1080, 780)
-        self.setMinimumSize(1020, 640)
+        self.setMinimumSize(900, 680)
         self.elements, self.feuilles, self.tache = [], [], None
         self.dossiers = {}                       # chemin : ligne de l'arbre
         self.masques = set()                     # numéros des fichiers cachés par la recherche ou le filtre
-        self.en_analyse = False
         self.diag = None                         # (Diagnostic, source) de la dernière analyse d'un disque RAW
-        self.illisibles, self._vue = set(), None
-        self.source = None                       # source des résultats affichés : (genre, chemin)
+        self.source, self.titre = None, ""       # source des résultats affichés : (genre, chemin)
+        self.choisie = None                      # source choisie sur le premier écran
+        self.disques, self.autres, self.cartes, self.lettres = [], [], {}, None
+        self.famille, self.familles = None, []
+        self.jeton, self.fil, self.attente = 0, None, None      # aperçu en cours et suivant
+        self.debut = 0.0
 
-        page = QWidget()
-        self.setCentralWidget(page)
-        v = QVBoxLayout(page)
+        centre = QWidget()
+        self.setCentralWidget(centre)
+        v = QVBoxLayout(centre)
         v.setContentsMargins(24, 20, 24, 20)
         v.setSpacing(12)
-        v.addWidget(self._texte("Récupérer les fichiers d'une clé USB", "titre"))
-        v.addWidget(self._texte("L'analyse et la copie n'écrivent jamais rien sur la clé.", "doux"))
+        self.ecrans = QStackedWidget()
+        self.ecrans.addWidget(self._ecran_choix())
+        self.ecrans.addWidget(self._ecran_resultats())
+        v.addWidget(self.ecrans, 1)
 
-        # --- source
+        # --- progression, commune aux deux écrans
+        self.zone_prog = QWidget()
+        h = QHBoxLayout(self.zone_prog)
+        h.setContentsMargins(0, 0, 0, 0)
+        g, ligne = QVBoxLayout(), QHBoxLayout()
+        self.t_prog, self.t_reste, self.barre = self._texte("", "doux"), self._texte("", "doux"), QProgressBar()
+        self.t_reste.setWordWrap(False)
+        self.barre.setTextVisible(False)
+        self.barre.setRange(0, 1000)
+        ligne.addWidget(self.t_prog, 1), ligne.addWidget(self.t_reste)
+        g.addLayout(ligne), g.addWidget(self.barre)
+        self.b_annuler = QPushButton("Annuler")
+        self.b_annuler.clicked.connect(self.annuler)
+        h.addLayout(g, 1), h.addWidget(self.b_annuler)
+        self.zone_prog.hide()
+        v.addWidget(self.zone_prog)
+
+        self.r_rapide.setChecked(True)
+        self.montrer([])
+        self.actualiser(lettre)
+        if lettre:
+            self.r_profond.setChecked(True)
+        self.veille = QTimer(self)               # une clé branchée apparaît toute seule
+        self.veille.timeout.connect(self.surveiller)
+        self.veille.start(1500)
+
+    # ---- construction
+    def _texte(self, t, nom):
+        l = QLabel(t)
+        l.setObjectName(nom)
+        l.setTextFormat(Qt.PlainText)
+        l.setWordWrap(True)
+        return l
+
+    def _bouton(self, t, action, nom="", aide=""):
+        b = QPushButton(t)
+        b.setObjectName(nom)
+        b.setToolTip(aide)
+        if action:
+            b.clicked.connect(lambda *_: action())
+        return b
+
+    def _ecran_choix(self):
+        zone, page, colonne = QScrollArea(), QWidget(), QWidget()
+        zone.setWidgetResizable(True)
+        zone.setFrameShape(QFrame.NoFrame)
+        page.setObjectName("page")
+        zone.setWidget(page)
+        zone.viewport().setAutoFillBackground(False)
+        colonne.setMaximumWidth(900)
+        h = QHBoxLayout(page)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.addStretch(1), h.addWidget(colonne, 100), h.addStretch(1)
+        v = QVBoxLayout(colonne)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(10)
+
         h = QHBoxLayout()
-        self.liste = QComboBox()
-        self.liste.setAccessibleName("Clé à analyser")
-        self.b_actualiser = QPushButton("Actualiser")
-        self.b_dossier = QPushButton("Dossier…")
-        self.b_dossier.setToolTip("Choisir un dossier, par exemple une copie de FOUND.000")
-        self.b_image = QPushButton("Ouvrir une image…")
-        self.b_image.setToolTip("Choisir une copie complète de clé (.img, .dd, .bin)")
-        self.b_creer = QPushButton("Créer une image…")
-        self.b_creer.setToolTip("Copier toute la clé dans un fichier du PC, puis travailler sur cette copie.\n"
-                                "Conseillé si la clé est lente, se déconnecte ou affiche des erreurs.")
-        h.addWidget(self.liste, 1)
-        for b in (self.b_actualiser, self.b_dossier, self.b_image, self.b_creer):
-            h.addWidget(b)
+        h.addWidget(self._texte("Récupérer des fichiers perdus", "titre"), 1)
+        self.b_derniers = self._bouton("Voir les derniers résultats", lambda: self.ecrans.setCurrentIndex(1), "plat")
+        h.addWidget(self.b_derniers)
         v.addLayout(h)
+        v.addWidget(self._texte("L'analyse et la copie n'écrivent jamais rien sur le disque à récupérer.", "doux"))
+        v.addSpacing(12)
 
-        # --- type d'analyse
+        v.addWidget(self._texte("Où étaient tes fichiers ?", "question"))
+        self.grille = QGridLayout()
+        self.grille.setSpacing(10)
+        v.addLayout(self.grille)
+        self.g_source = QButtonGroup(self)
         h = QHBoxLayout()
-        h.setSpacing(12)
-        self.r_rapide = self._choix(h, "Clé vide ou fichiers cachés",
-                                    "Fichiers .CHK ou masqués par un virus. Rapide.")
-        self.r_profond = self._choix(h, "Fichiers supprimés ou clé formatée",
-                                     "Lit toute la clé, secteur par secteur. Plus long.")
-        self.r_raw = self._choix(h, "Disque RAW ou illisible",
-                                 "Windows demande de formater. Retrouve les fichiers avec leurs noms.")
-        groupe = QButtonGroup(self)
-        groupe.addButton(self.r_raw)
-        groupe.addButton(self.r_rapide), groupe.addButton(self.r_profond)
-        self.b_analyser = QPushButton("Analyser")
-        self.b_analyser.setObjectName("principal")
-        self.b_analyser.setMinimumWidth(110)
-        h.addWidget(self.b_analyser, 0, Qt.AlignVCenter)
+        h.setSpacing(2)
+        self.b_interne = self._bouton("Disque interne", None, "plat")
+        self.menu = QMenu(self)
+        self.b_interne.setMenu(self.menu)
+        self.b_dossier = self._bouton("Dossier…", self.choisir_dossier, "plat", "Par exemple une copie de FOUND.000")
+        self.b_image = self._bouton("Image de disque…", self.choisir_image, "plat", "Copie complète d'une clé (.img, .dd, .bin)")
+        self.b_actualiser = self._bouton("Actualiser", self.actualiser, "plat", "Chercher à nouveau les disques branchés")
+        h.addWidget(self._court("Ailleurs :"))
+        for b in (self.b_interne, self.b_dossier, self.b_image):
+            h.addWidget(b)
+        h.addStretch(1), h.addWidget(self.b_actualiser)
+        v.addLayout(h)
+        v.addSpacing(12)
+
+        v.addWidget(self._texte("Que s'est-il passé ?", "question"))
+        self.r_rapide = self._choix(v, "Mes fichiers ont disparu ou sont cachés",
+                                    "La clé semble vide, un virus est passé, ou Windows a créé un dossier FOUND.000. Rapide.")
+        self.r_profond = self._choix(v, "J'ai supprimé des fichiers ou formaté",
+                                     "Lit tout le disque à la recherche des fichiers effacés. Plus long.")
+        self.r_raw = self._choix(v, "Windows demande de formater le disque",
+                                 "Disque RAW ou illisible. Retrouve les fichiers avec leurs noms et leurs dossiers.")
+        self.g_type = QButtonGroup(self)
+        for r in (self.r_rapide, self.r_profond, self.r_raw):
+            self.g_type.addButton(r)
+            r.toggled.connect(self._maj_choix)
+        v.addSpacing(8)
+
+        h = QHBoxLayout()
+        self.b_creer = self._bouton("Créer une image d'abord…", self.creer_image, "",
+                                    "Copier tout le disque dans un fichier du PC, puis travailler sur cette copie.\n"
+                                    "Conseillé si le disque est lent, se déconnecte ou affiche des erreurs.")
+        self.t_info = self._texte("", "alerte")
+        self.t_info.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.b_analyser = self._bouton("Analyser", self.analyser, "principal")
+        self.b_analyser.setMinimumWidth(150)
+        h.addWidget(self.b_creer), h.addWidget(self.t_info, 1), h.addWidget(self.b_analyser)
+        v.addLayout(h)
+        v.addStretch(1)
+        return zone
+
+    def _court(self, t):
+        l = self._texte(t, "doux")
+        l.setWordWrap(False)
+        return l
+
+    def _ecran_resultats(self):
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(12)
+
+        h = QHBoxLayout()
+        self.b_retour = self._bouton("Retour", self.retour, "", "Choisir un autre disque ou une autre analyse")
+        t = QVBoxLayout()
+        t.setSpacing(0)
+        self.t_titre, self.resume = self._texte("", "question"), self._texte("", "doux")
+        t.addWidget(self.t_titre), t.addWidget(self.resume)
+        self.filtre = QComboBox()
+        self.filtre.setAccessibleName("Filtrer par état")
+        self.b_tout = self._bouton("Tout cocher", lambda: self.cocher(True), "",
+                                   "Coche les fichiers affichés, sauf ceux qui sont suspects ou perdus")
+        self.b_rien = self._bouton("Tout décocher", lambda: self.cocher(False))
+        h.addWidget(self.b_retour), h.addSpacing(8), h.addLayout(t, 1)
+        for x in (self.filtre, self.b_tout, self.b_rien):
+            h.addWidget(x)
         v.addLayout(h)
 
         # --- diagnostic d'un disque RAW
@@ -197,185 +398,237 @@ class Fenetre(QMainWindow):
         self.zone_diag.setObjectName("diagnostic")
         h = QHBoxLayout(self.zone_diag)
         self.t_diag = self._texte("", "aide")
-        self.b_reparer = QPushButton("Réparer le disque…")
+        self.b_reparer = self._bouton("Réparer le disque…", self.reparer)
         h.addWidget(self.t_diag, 1), h.addWidget(self.b_reparer)
         self.zone_diag.hide()
         v.addWidget(self.zone_diag)
 
-        # --- résultats
         h = QHBoxLayout()
-        self.resume = self._texte("Résultats", "etape")
+        h.setSpacing(6)
+        self.g_famille, self.b_familles = QButtonGroup(self), {}
+        for f in (None, *FAMILLES, "Autres"):
+            b = self.b_familles[f] = self._bouton(f or "Tous", lambda f=f: self.choisir_famille(f), "famille")
+            b.setCheckable(True)
+            self.g_famille.addButton(b)
+            h.addWidget(b)
         self.recherche = QLineEdit()
         self.recherche.setPlaceholderText("Rechercher un nom")
         self.recherche.setClearButtonEnabled(True)
-        self.recherche.setMaximumWidth(230)
-        self.filtre = QComboBox()
-        self.filtre.setAccessibleName("Filtrer par type")
-        self.b_tout, self.b_rien = QPushButton("Tout cocher"), QPushButton("Tout décocher")
-        h.addWidget(self.resume, 1)
-        for x in (self.recherche, self.filtre, self.b_tout, self.b_rien):
-            h.addWidget(x)
-        v.addLayout(h)
+        self.recherche.setMinimumWidth(190)
+        self.recherche.setMaximumWidth(320)
+        h.addStretch(1), h.addWidget(self.recherche, 2)
+        self.zone_filtres = QWidget()
+        h.setContentsMargins(0, 0, 0, 0)
+        self.zone_filtres.setLayout(h)
+        v.addWidget(self.zone_filtres)
 
         self.arbre = QTreeWidget()
-        self.arbre.setHeaderLabels(["Nom", "Taille", "État", "Modifié le", "Origine"])
+        self.arbre.setHeaderLabels(["Nom", "Taille", "État", "Modifié le"])
         self.arbre.setUniformRowHeights(True)
         self.arbre.setSortingEnabled(True)
         self.arbre.header().setSectionResizeMode(0, QHeaderView.Stretch)
         self.arbre.header().setStretchLastSection(False)
-        for c, l in ((1, 100), (2, 110), (3, 110), (4, 215)):
+        for c, l in ((1, 95), (2, 105), (3, 105)):
             self.arbre.setColumnWidth(c, l)
+        cote = QFrame()
+        cote.setObjectName("panneau")
+        cote.setMinimumWidth(250)
+        g = QVBoxLayout(cote)
+        g.setContentsMargins(14, 14, 14, 14)
+        self.a_image, self.a_nom, self.a_infos = (self._texte("", n) for n in ("image", "nom", "aide"))
+        self.a_image.setAlignment(Qt.AlignCenter)
+        self.a_image.setMinimumHeight(210)
+        self.a_image.setMaximumHeight(320)
+        g.addWidget(self.a_image, 1), g.addWidget(self.a_nom), g.addWidget(self.a_infos), g.addStretch(1)
+        partage = QSplitter()
+        partage.setChildrenCollapsible(False)
+        partage.setHandleWidth(12)
+        partage.addWidget(self.arbre), partage.addWidget(cote)
+        partage.setStretchFactor(0, 1), partage.setStretchFactor(1, 0)
+        partage.setSizes([740, 280])
+
         self.vide = self._texte("", "vide")
         self.vide.setAlignment(Qt.AlignCenter)
-        self.pile = QStackedWidget()
         cadre = QFrame()
         cadre.setObjectName("panneau")
         QVBoxLayout(cadre).addWidget(self.vide)
-        self.pile.addWidget(cadre), self.pile.addWidget(self.arbre)
+        self.pile = QStackedWidget()
+        self.pile.addWidget(cadre), self.pile.addWidget(partage)
         v.addWidget(self.pile, 1)
 
-        # --- progression
-        self.zone_prog = QWidget()
-        h = QHBoxLayout(self.zone_prog)
-        h.setContentsMargins(0, 0, 0, 0)
-        g = QVBoxLayout()
-        self.t_prog, self.barre = self._texte("", "doux"), QProgressBar()
-        self.barre.setTextVisible(False)
-        self.barre.setRange(0, 1000)
-        g.addWidget(self.t_prog), g.addWidget(self.barre)
-        self.b_annuler = QPushButton("Annuler")
-        h.addLayout(g, 1), h.addWidget(self.b_annuler)
-        self.zone_prog.hide()
-        v.addWidget(self.zone_prog)
-
         # --- destination
-        h = QHBoxLayout()
+        self.zone_dest = QWidget()
+        h = QHBoxLayout(self.zone_dest)
+        h.setContentsMargins(0, 0, 0, 0)
         self.dest = QLineEdit(os.path.normpath(os.path.join(
             QStandardPaths.writableLocation(QStandardPaths.DownloadLocation) or os.path.expanduser("~"), "RecupCle")))
         self.dest.setAccessibleName("Dossier de destination")
-        self.b_dest = QPushButton("Changer…")
-        self.b_recup = QPushButton("Récupérer")
-        self.b_recup.setObjectName("principal")
-        h.addWidget(self._texte("Enregistrer dans", "doux"))
+        self.b_dest = self._bouton("Changer…", self.choisir_dest)
+        self.b_recup = self._bouton("Récupérer", self.recuperer, "principal")
+        h.addWidget(self._court("Enregistrer dans"))
         h.addWidget(self.dest, 1), h.addWidget(self.b_dest), h.addWidget(self.b_recup)
-        v.addLayout(h)
+        v.addWidget(self.zone_dest)
 
-        self.b_actualiser.clicked.connect(lambda: self.actualiser())
-        self.b_dossier.clicked.connect(self.choisir_dossier)
-        self.b_image.clicked.connect(self.choisir_image)
-        self.b_creer.clicked.connect(self.creer_image)
-        for r in (self.r_rapide, self.r_profond, self.r_raw):
-            r.toggled.connect(self._maj_choix)
-        self.b_reparer.clicked.connect(self.reparer)
-        self.b_analyser.clicked.connect(self.analyser)
-        self.b_annuler.clicked.connect(self.annuler)
         self.recherche.textChanged.connect(self.filtrer)
         self.filtre.currentIndexChanged.connect(self.filtrer)
-        self.b_tout.clicked.connect(lambda: self.cocher(True))
-        self.b_rien.clicked.connect(lambda: self.cocher(False))
         self.differe = QTimer(self)              # cocher un dossier modifie chaque fichier : un seul recalcul
         self.differe.setSingleShot(True)
         self.differe.timeout.connect(self._maj_selection)
         self.arbre.itemChanged.connect(lambda *_: self.differe.start(0))
-        self.b_dest.clicked.connect(self.choisir_dest)
-        self.b_recup.clicked.connect(self.recuperer)
-        self.liste.currentIndexChanged.connect(self._maj_source)
+        self.arbre.currentItemChanged.connect(lambda it, _avant: self.apercevoir(it))
+        return page
 
-        self.r_rapide.setChecked(True)
-        self.actualiser(lettre)
-        self.montrer([])
-        self.vide.setText("Choisis ta clé et le type d'analyse, puis clique sur « Analyser ».")
-        if lettre:
-            self.r_profond.setChecked(True)
+    def _carte(self, titre, aide):
+        """Carte dont toute la surface est cliquable ; renvoie (bouton radio, disposition)."""
+        f = QFrame()
+        f.setObjectName("choix")
+        g = QVBoxLayout(f)
+        g.setContentsMargins(14, 10, 14, 10)
+        g.setSpacing(3)
+        r = QRadioButton(titre.replace("&", "&&"))
+        a = self._texte(aide, "aide")
+        a.setIndent(25)
+        g.addWidget(r), g.addWidget(a)
+        f.mousePressEvent = lambda _e: r.setChecked(True) if r.isEnabled() else None
+        r.cadre, r.aide = f, a
+        return r, g
 
+    def _choix(self, v, titre, aide):
+        r, _ = self._carte(titre, aide)
+        v.addWidget(r.cadre)
+        return r
+
+    def _maj_choix(self):
+        for r in (self.r_rapide, self.r_profond, self.r_raw, *self.cartes.values()):
+            if r.cadre.property("actif") != r.isChecked():
+                r.cadre.setProperty("actif", r.isChecked())
+                r.cadre.style().unpolish(r.cadre), r.cadre.style().polish(r.cadre)
+
+    # ---- source
     def reprendre(self, lettre, action=""):
         """Reprend l'action demandée avant la relance en administrateur."""
-        if self.liste.currentData() == ("disque", lettre) and lecteurs.est_admin():
+        if self.choisie == ("disque", lettre) and lecteurs.est_admin():
             if action == "--raw":
                 self.r_raw.setChecked(True)
             self.creer_image() if action == "--image" else self.analyser()
         else:
-            self.vide.setText(f"La clé {lettre} n'est plus accessible. Rebranche-la, clique sur « Actualiser », "
-                              "puis recommence.")
+            self.t_info.setText(f"Le disque {lettre} n'est plus accessible. Rebranche-le, puis recommence.")
 
-    # ---- construction
-    def _texte(self, t, nom):
-        l = QLabel(t)
-        l.setObjectName(nom)
-        l.setWordWrap(True)
-        return l
+    def surveiller(self):
+        if self.tache is None and lecteurs.lettres() != self.lettres:
+            self.actualiser()
 
-    def _choix(self, h, titre, aide):
-        f = QFrame()
-        f.setObjectName("choix")
-        g = QVBoxLayout(f)
-        g.setContentsMargins(14, 11, 14, 11)
-        r = QRadioButton(titre)
-        g.addWidget(r)
-        a = self._texte(aide, "aide")
-        a.setIndent(25)
-        g.addWidget(a)
-        f.mousePressEvent = lambda _e: r.setChecked(True) if r.isEnabled() else None
-        h.addWidget(f, 1)
-        r.cadre = f
-        return r
+    def nom_source(self, source):
+        genre, chemin = source
+        if genre == "disque":
+            d = next((d for d in self.disques if d.lettre == chemin), None)
+            return f"{d.nom} ({chemin})" if d else f"Disque {chemin}"
+        return os.path.basename(chemin) or chemin
 
-    def _maj_choix(self):
-        for r in (self.r_rapide, self.r_profond, self.r_raw):
-            r.cadre.setProperty("actif", r.isChecked())
-            r.cadre.style().unpolish(r.cadre), r.cadre.style().polish(r.cadre)
-
-    # ---- source
     def actualiser(self, lettre=None):
-        garde = lettre or (self.liste.currentData() or (None, None))[1]
-        autres = [(self.liste.itemText(i), self.liste.itemData(i)) for i in range(self.liste.count())
-                  if self.liste.itemData(i) and self.liste.itemData(i)[0] != "disque"]
-        self.liste.blockSignals(True)
-        self.liste.clear()
-        self.illisibles.clear()
-        for d in lecteurs.disques():
-            if d.systeme == "illisible":
-                self.illisibles.add(d.lettre)
-            detail = ("illisible par Windows" if d.systeme == "illisible" else
-                      f"{taille_lisible(d.total - d.libre)} occupés sur {taille_lisible(d.total)}" if d.total
-                      else "contenu illisible par Windows")
-            self.liste.addItem(f"{d.nom} ({d.lettre})  ·  {'RAW' if d.systeme == 'illisible' else d.systeme}  ·  {detail}", ("disque", d.lettre))
-        for t, d in autres:
-            self.liste.addItem(t, d)
-        if not self.liste.count():
-            self.liste.addItem("Aucune clé détectée : branche-la, puis clique sur « Actualiser »", None)
-        for i in range(self.liste.count()):
-            if garde and (self.liste.itemData(i) or (0, 0))[1] == garde:
-                self.liste.setCurrentIndex(i)
-        self.liste.blockSignals(False)
-        self._maj_source()
+        """Relit les disques. Les disques internes restent dans leur menu, sauf s'ils sont illisibles."""
+        self.lettres = lecteurs.lettres()
+        self.disques = lecteurs.disques()
+        presents = {("disque", d.lettre) for d in self.disques}
+        self.autres = [a for a in self.autres if a[0] != "disque" or a in presents]
+        voulue = ("disque", lettre) if lettre else self.choisie
+        visibles = [("disque", d.lettre) for d in self.disques if d.externe or d.systeme == "illisible"]
+        if voulue in presents and voulue not in visibles and voulue not in self.autres:
+            self.autres.append(voulue)
+        sources = visibles + [a for a in self.autres if a not in visibles]
+        if voulue not in sources:                # un seul disque externe : pas d'hésitation possible
+            voulue = sources[0] if len(sources) == 1 and not lettre else None
+        self._dessiner(sources, voulue)
+        self.menu.clear()
+        for d in self.disques:
+            if ("disque", d.lettre) not in visibles:
+                self.menu.addAction(self.nom_source(("disque", d.lettre)).replace("&", "&&"),
+                                    lambda l=d.lettre: self._ajouter("disque", l))
+        self.b_interne.setVisible(not self.menu.isEmpty())
+
+    def _dessiner(self, sources, voulue):
+        while self.grille.count():
+            w = self.grille.takeAt(0).widget()
+            w.hide()
+            w.deleteLater()
+        self.cartes = {}
+        infos = {("disque", d.lettre): d for d in self.disques}
+        for i, s in enumerate(sources):
+            d = infos.get(s)
+            if d and d.systeme == "illisible":
+                aide = "RAW : illisible par Windows"
+            elif d:
+                aide = f"{d.systeme}, {taille_lisible(d.total - d.libre)} occupés sur {taille_lisible(d.total)}"
+            else:
+                aide = "Dossier" if s[0] == "dossier" else "Image de disque"
+            r, g = self._carte(self.nom_source(s), aide)
+            r.cadre.setToolTip("" if d else s[1])
+            if d and d.systeme == "illisible":
+                r.aide.setObjectName("alerte")
+            elif d and d.total:
+                j = QProgressBar()
+                j.setObjectName("jauge")
+                j.setTextVisible(False)
+                j.setRange(0, 1000)
+                j.setValue(int((d.total - d.libre) / d.total * 1000))
+                h = QHBoxLayout()
+                h.setContentsMargins(25, 4, 0, 2)
+                h.addWidget(j)
+                g.addLayout(h)
+            g.addStretch(1)
+            self.cartes[s] = r
+            self.g_source.addButton(r)
+            r.toggled.connect(lambda oui, s=s: self._choisir(s) if oui else self._maj_choix())
+            self.grille.addWidget(r.cadre, i // 3, i % 3)
+        for c in range(3):
+            self.grille.setColumnStretch(c, 1 if c < max(2, len(sources)) else 0)
+        if not sources:
+            f = QFrame()
+            f.setObjectName("attente")
+            t = self._texte("Branche ta clé ou ton disque externe : il apparaîtra ici tout seul.", "doux")
+            t.setAlignment(Qt.AlignCenter)
+            g = QVBoxLayout(f)
+            g.setContentsMargins(14, 22, 14, 22)
+            g.addWidget(t)
+            self.grille.addWidget(f, 0, 0, 1, 3)
+        change = voulue != self.choisie
+        self.choisie = voulue
+        if voulue:
+            self.cartes[voulue].blockSignals(True)
+            self.cartes[voulue].setChecked(True)
+            self.cartes[voulue].blockSignals(False)
+        self._maj_source(change)
+
+    def _choisir(self, s):
+        change, self.choisie = s != self.choisie, s
+        self._maj_source(change)
 
     def _ajouter(self, genre, chemin):
-        for i in range(self.liste.count() - 1, -1, -1):
-            if self.liste.itemData(i) in (None, (genre, chemin)):
-                self.liste.removeItem(i)
-        self.liste.addItem(chemin, (genre, chemin))
-        self.liste.setCurrentIndex(self.liste.count() - 1)
-        self._maj_source()
+        s = (genre, chemin)
+        if s not in self.cartes:
+            self.autres.append(s)
+            self._dessiner([*self.cartes, s], s)
+        else:
+            self.cartes[s].setChecked(True)
 
-    def _maj_source(self):
-        s, libre = self.liste.currentData(), self.tache is None
+    def _maj_source(self, nouvelle=False):
+        """Adapte les questions au disque choisi ; « nouvelle » : propose l'analyse la plus adaptée."""
+        s = self.choisie
         genre = s[0] if s else None
-        self.r_rapide.setEnabled(libre and genre != "image")
-        self.r_profond.setEnabled(libre and genre != "dossier")
-        self.r_raw.setEnabled(libre and genre != "dossier")
-        if s != self._vue:                       # nouvelle source : propose l'analyse la plus adaptée
-            self._vue = s
-            if genre == "disque" and s[1] in self.illisibles:
+        self.r_rapide.setEnabled(genre != "image")
+        self.r_profond.setEnabled(genre != "dossier")
+        self.r_raw.setEnabled(genre != "dossier")
+        if nouvelle:
+            self.t_info.setText("")
+            if any(s == ("disque", d.lettre) and d.systeme == "illisible" for d in self.disques):
                 self.r_raw.setChecked(True)
         if genre == "image" and self.r_rapide.isChecked():
             self.r_profond.setChecked(True)
         elif genre == "dossier":
             self.r_rapide.setChecked(True)
         self._maj_choix()
-        self.b_analyser.setEnabled(libre and s is not None)
-        self.b_creer.setEnabled(libre and genre == "disque")
-        self.b_reparer.setEnabled(libre)
+        self.b_analyser.setEnabled(s is not None)
+        self.b_creer.setEnabled(genre == "disque")
 
     def choisir_dossier(self):
         d = QFileDialog.getExistingDirectory(self, "Dossier à analyser")
@@ -383,7 +636,7 @@ class Fenetre(QMainWindow):
             self._ajouter("dossier", os.path.normpath(d))
 
     def choisir_image(self):
-        f, _ = QFileDialog.getOpenFileName(self, "Image disque", "", "Images disque (*.img *.dd *.bin *.raw);;Tous les fichiers (*)")
+        f, _ = QFileDialog.getOpenFileName(self, "Image de disque", "", "Images de disque (*.img *.dd *.bin *.raw);;Tous les fichiers (*)")
         if f:
             self._ajouter("image", os.path.normpath(f))
 
@@ -392,52 +645,53 @@ class Fenetre(QMainWindow):
         if d:
             self.dest.setText(os.path.normpath(d))
 
+    def retour(self):
+        self.b_derniers.setVisible(bool(self.elements))
+        self.ecrans.setCurrentIndex(0)
+
     # ---- tâches
-    def _lancer(self, travail, suite):
+    def _lancer(self, travail, suite, echec=""):
+        self._arreter_apercu()
+        self.t_info.setText("")
+        self.debut = time.monotonic()
         self.tache = t = Tache(travail, self)
         t.progres.connect(self._progres)
         t.fini.connect(lambda r: (self._terminer(), suite(r)))
-        t.erreur.connect(lambda m: (self._terminer(), QMessageBox.warning(self, "RécupClé", m)))
-        t.annulee.connect(self._terminer)
+        t.erreur.connect(lambda m: (self._terminer(echec), QMessageBox.warning(self, "RécupClé", m)))
+        t.annulee.connect(lambda: self._terminer(echec))
         self._occuper(True)
         t.start()
 
     def _lancer_analyse(self, travail, suite):
-        """Cache les anciens résultats ; ils reviennent si l'analyse est annulée ou échoue."""
-        self.en_analyse = True
-        self.vide.setText("Analyse en cours…")
-        self.pile.setCurrentIndex(0)
-        self.zone_diag.hide()
-        self._lancer(travail, suite)
+        self.ecrans.setCurrentIndex(0)
+        self._lancer(travail, suite, "L'analyse n'est pas allée au bout.")
 
     def _occuper(self, oui):
         self.zone_prog.setVisible(oui)
         self.b_annuler.setEnabled(True)
         self.t_prog.setText("Démarrage…")
+        self.t_reste.setText("")
         self.barre.setValue(0)
-        for w in (self.liste, self.b_actualiser, self.b_dossier, self.b_image, self.b_creer, self.dest, self.b_dest, self.arbre,
-                  self.b_tout, self.b_rien, self.recherche, self.filtre):
-            w.setEnabled(not oui)
-        self._maj_source()
-        self._maj_selection()
+        for i in range(self.ecrans.count()):
+            self.ecrans.widget(i).setEnabled(not oui)
 
-    def _terminer(self):
+    def _terminer(self, message=""):
         t, self.tache = self.tache, None
         if t:
             t.wait()
             t.deleteLater()
-        if self.en_analyse:
-            self.en_analyse = False
-            self.vide.setText("L'analyse n'est pas allée au bout. Clique sur « Analyser » pour recommencer.")
-            self.pile.setCurrentIndex(1 if self.elements else 0)
-            self._maj_diag()
         self._occuper(False)
+        self.t_info.setText(message)
 
     def _progres(self, part, texte):
         self.barre.setRange(0, 0 if part is None else 1000)
+        self.t_prog.setText(texte)
+        reste, ecoule = "", time.monotonic() - self.debut
         if part is not None:
             self.barre.setValue(int(part * 1000))
-        self.t_prog.setText(texte)
+            if ecoule > 5 and .01 < part < 1:    # trop tôt, l'estimation n'a pas de sens
+                reste = f"Encore {duree_lisible(ecoule * (1 - part) / part)}"
+        self.t_reste.setText(reste)
 
     def annuler(self):
         if self.tache:
@@ -453,6 +707,7 @@ class Fenetre(QMainWindow):
             if self.tache:
                 self.tache.stop = True
                 self.tache.wait()
+        self._arreter_apercu()
         e.accept()
 
     def _admin_ok(self, lettre, *options):
@@ -470,10 +725,10 @@ class Fenetre(QMainWindow):
 
     # ---- image de la clé
     def creer_image(self):
-        s = self.liste.currentData()
+        s = self.choisie
         if not s or s[0] != "disque" or not self._admin_ok(s[1], "--image"):
             return
-        disques = {d.lettre: d for d in lecteurs.disques()}
+        disques = {d.lettre: d for d in self.disques}
         nom = moteur.propre(disques[s[1]].nom if s[1] in disques else "") or "Clé USB"
         dossier = self.dest.text().strip()
         if not os.path.isdir(dossier):
@@ -520,7 +775,7 @@ class Fenetre(QMainWindow):
 
     # ---- analyse
     def analyser(self):
-        s = self.liste.currentData()
+        s = self.choisie
         if not s:
             return
         genre, chemin = s
@@ -580,6 +835,7 @@ class Fenetre(QMainWindow):
         self.diag = None
         self._maj_diag()
         self.actualiser()
+        self.retour()
         QMessageBox.information(
             self, "RécupClé", f"Le secteur de démarrage {systeme} du disque {lettre} est réparé et contrôlé.\n\n"
             "Débranche le disque, rebranche-le, puis ouvre-le dans Windows. S'il est encore illisible, d'autres parties "
@@ -587,16 +843,18 @@ class Fenetre(QMainWindow):
 
     def _resultats(self, elements, source, profond, illisibles=0, diag=None):
         self.source, self.diag = source, (diag, source) if diag else None
+        self.titre = self.nom_source(source)
         self._maj_diag()
         self.montrer(elements)
+        self.ecrans.setCurrentIndex(1)
         if not elements:
             self.vide.setText(
-                "Aucun fichier trouvé dans les dossiers de ce disque.\n\nEssaie l'analyse « Fichiers supprimés ou clé "
-                "formatée »." if diag else
+                "Aucun fichier trouvé dans les dossiers de ce disque.\n\nReviens en arrière et essaie "
+                "« J'ai supprimé des fichiers ou formaté »." if diag else
                 "Aucun fichier récupérable trouvé.\n\nSi la clé a subi un formatage complet (et non rapide), "
                 "son contenu a été effacé pour de bon." if profond else
-                "Aucun fichier .CHK ni fichier masqué trouvé.\n\nSi les fichiers ont été supprimés ou la clé formatée, "
-                "essaie l'autre analyse.")
+                "Aucun fichier caché trouvé.\n\nSi les fichiers ont été supprimés ou la clé formatée, reviens en arrière "
+                "et choisis « J'ai supprimé des fichiers ou formaté ».")
         suspects = sum(e.suspect for e in elements)
         notes = []
         if suspects:
@@ -609,6 +867,7 @@ class Fenetre(QMainWindow):
             QMessageBox.warning(self, "À savoir", "\n\n".join(notes))
 
     def montrer(self, elements):
+        self._arreter_apercu()
         self.elements, self.feuilles, self.masques = elements, [], set()
         a = self.arbre
         a.blockSignals(True)
@@ -636,11 +895,12 @@ class Fenetre(QMainWindow):
         droite = Qt.AlignRight | Qt.AlignVCenter
         couleurs = {k: QColor(c) for k, c in COULEURS.items()}
         rouge, clair = QColor("#ec8f80"), QColor("#e6ebe9")
-        for e in elements:
+        for i, e in enumerate(elements):
             parent, _, nom = e.chemin.rpartition("/")
             etat = "Suspect" if e.suspect else e.etat
             date = date_lisible(e.date) if e.date else ""
-            it = Ligne([nom, taille_lisible(e.taille), etat, date, e.origine], e.taille, e.date or 0)
+            it = Ligne([nom, taille_lisible(e.taille), etat, date], e.taille, e.date or 0)
+            it.numero = i
             it.setTextAlignment(1, droite)
             it.setForeground(2, rouge if e.suspect else couleurs.get(e.etat, clair))
             it.setToolTip(0, e.chemin)
@@ -659,22 +919,42 @@ class Fenetre(QMainWindow):
             a.expandToDepth(0)
         a.setUpdatesEnabled(True)
         a.blockSignals(False)
+        self.familles = [FAMILLE.get(e.ext, "Autres") for e in elements]
+        self.famille = None
+        self.b_familles[None].setChecked(True)
+        for f, b in self.b_familles.items():
+            n = self.familles.count(f) if f else len(elements)
+            b.setText(f"{f or 'Tous'} ({n:,})".replace(",", "\u202f"))
+            b.setVisible(f is None or n > 0)
         self.filtre.blockSignals(True)
         self.filtre.clear()
-        self.filtre.addItem("Tous les types", None)
-        for x in sorted({e.ext for e in elements if e.ext and len(e.ext) < 8}):
-            self.filtre.addItem("." + x, x)
+        self.filtre.addItem("Tous les états", None)
+        for x in sorted({"Suspect" if e.suspect else e.etat for e in elements}):
+            self.filtre.addItem(x, x)
         self.filtre.blockSignals(False)
+        self.recherche.blockSignals(True)
         self.recherche.clear()
+        self.recherche.blockSignals(False)
         self.pile.setCurrentIndex(1 if elements else 0)
+        for w in (self.zone_filtres, self.zone_dest, self.filtre, self.b_tout, self.b_rien):
+            w.setVisible(bool(elements))         # rien à trier : rien à montrer
+        self.b_derniers.setVisible(bool(elements))
+        self.t_titre.setText(self.titre)
+        self.apercevoir(None)
         self._maj_selection()
 
+    def choisir_famille(self, f):
+        self.famille = f
+        self.b_familles[f].setChecked(True)
+        self.filtrer()
+
     def filtrer(self):
-        mot, ext = self.recherche.text().lower().strip(), self.filtre.currentData()
+        mot, etat = self.recherche.text().lower().strip(), self.filtre.currentData()
         self.arbre.setUpdatesEnabled(False)
         masques, visibles = set(), set()
         for i, e in enumerate(self.elements):
-            if (mot and mot not in e.chemin.lower()) or (ext and e.ext != ext):
+            if (mot and mot not in e.chemin.lower()) or (self.famille and self.familles[i] != self.famille) or \
+                    (etat and etat != ("Suspect" if e.suspect else e.etat)):
                 masques.add(i)
             else:
                 ch = e.chemin.rpartition("/")[0]
@@ -708,19 +988,69 @@ class Fenetre(QMainWindow):
                 if i not in self.masques and it.checkState(0) == Qt.Checked]
 
     def _maj_selection(self):
-        s, libre = [] if self.en_analyse else self.selection(), self.tache is None
-        t = "Résultats"
-        if self.elements and not self.en_analyse:
-            t = f"{nombre(len(self.elements), 'fichier')} trouvé{'s' if len(self.elements) > 1 else ''}"
-            if self.masques:
-                t += f", {nombre(len(self.elements) - len(self.masques), 'affiché')}"
+        s = self.selection()
+        t = f"{nombre(len(self.elements), 'fichier')} trouvé{'s' if len(self.elements) > 1 else ''}" if self.elements \
+            else "Aucun fichier trouvé"
+        if self.masques:
+            t += f", {nombre(len(self.elements) - len(self.masques), 'affiché')}"
         self.resume.setText(t)
         self.b_recup.setToolTip("Seuls les fichiers cochés et affichés sont récupérés." if self.masques else "")
         self.b_recup.setText(f"Récupérer {nombre(len(s), 'fichier')} ({taille_lisible(sum(e.taille for e in s))})"
                              if s else "Récupérer")
-        self.b_recup.setEnabled(libre and bool(s))
-        for w in (self.recherche, self.filtre, self.b_tout, self.b_rien):
-            w.setEnabled(libre and bool(self.elements))
+        self.b_recup.setEnabled(bool(s))
+
+    # ---- aperçu
+    def apercevoir(self, it):
+        self.jeton += 1                          # un aperçu encore en route pour un autre fichier sera ignoré
+        self.attente = None
+        self.a_image.setPixmap(QPixmap())
+        self.a_image.setAlignment(Qt.AlignCenter)
+        if it is None or it.numero is None:
+            self.a_image.setText("Clique sur un fichier pour le voir ici.")
+            self.a_nom.setText(""), self.a_infos.setText("")
+            return
+        e = self.elements[it.numero]
+        self.a_nom.setText(e.chemin.rpartition("/")[2])
+        aide = "Programme ou raccourci, souvent utilisé par les virus de clé USB." if e.suspect else AIDE_ETAT.get(e.etat, "")
+        self.a_infos.setText("\n".join(x for x in (
+            f"{taille_lisible(e.taille)}" + (f", modifié le {date_lisible(e.date)}" if e.date else ""), e.origine, "", aide) if x or aide))
+        self.a_image.setText("Lecture…")
+        self.attente = (self.jeton, e)
+        self._apercu_suivant()
+
+    def _apercu_suivant(self):
+        if self.fil or not self.attente or self.tache:
+            return
+        (jeton, e), self.attente = self.attente, None
+        self.fil = t = Apercu(jeton, e, self.source, self)
+        t.pret.connect(self._apercu_pret)
+
+        def fini():
+            t.deleteLater()
+            if self.fil is t:
+                self.fil = None
+                self._apercu_suivant()
+        t.finished.connect(fini)
+        t.start()
+
+    def _apercu_pret(self, jeton, r):
+        if jeton != self.jeton:
+            return
+        if isinstance(r, QImage):
+            self.a_image.setPixmap(QPixmap.fromImage(r).scaled(
+                self.a_image.contentsRect().size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        elif isinstance(r, str):
+            self.a_image.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+            self.a_image.setText("\n".join(l[:60] for l in r.splitlines()[:11]))
+        else:
+            self.a_image.setText("Pas d'aperçu pour ce fichier.")
+
+    def _arreter_apercu(self):
+        self.attente = None
+        self.jeton += 1
+        t, self.fil = self.fil, None
+        if t:
+            t.wait()
 
     # ---- récupération
     def recuperer(self):
@@ -777,6 +1107,22 @@ def ouvrir(source):
     return moteur.LecteurVolume(chemin) if genre == "disque" else moteur.LecteurFichier(chemin)
 
 
+def icone():
+    """Clé USB claire sur fond vert, dessinée ici pour ne dépendre d'aucun fichier."""
+    p = QPixmap(64, 64)
+    p.fill(Qt.transparent)
+    d = QPainter(p)
+    d.setRenderHint(QPainter.Antialiasing)
+    d.setPen(Qt.NoPen)
+    for couleur, x, y, l, h, rayon in (("#4fc3a1", 2, 2, 60, 60, 14), ("#0d1f1a", 24, 10, 16, 16, 2),
+                                       ("#4fc3a1", 28, 15, 3, 5, 0), ("#4fc3a1", 33, 15, 3, 5, 0),
+                                       ("#0d1f1a", 18, 24, 28, 30, 6)):
+        d.setBrush(QColor(couleur))
+        d.drawRoundedRect(QRectF(x, y, l, h), rayon, rayon)
+    d.end()
+    return QIcon(p)
+
+
 def palette():
     p = QPalette()
     for role, c in ((QPalette.Window, "#5d7572"), (QPalette.Base, "#222b2d"), (QPalette.AlternateBase, "#1b2225"),
@@ -788,7 +1134,11 @@ def palette():
 
 
 def main():
+    if os.name == "nt":                          # icône propre dans la barre des tâches, pas celle de Python
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("RecupCle")
     app = QApplication(sys.argv)
+    app.setWindowIcon(icone())
     app.setApplicationName("RécupClé")
     app.setStyle("Fusion")
     app.setPalette(palette())

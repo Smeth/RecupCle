@@ -1059,8 +1059,8 @@ def risque_destination(source: tuple, destination: str, disques) -> str | None:
     disque = next((d for d in disques if d.lettre.upper() == lettre), None)
     if disque is None:                           # disque de Windows : la source est une copie sur le PC
         return None
-    # Un disque dur USB se déclare « fixe », comme un second disque du PC : on demande.
-    return "interdit" if disque.amovible else "confirmer"
+    # Disque interne : sans doute une copie sur un second disque du PC, mais on demande.
+    return "interdit" if disque.externe else "confirmer"
 
 
 def _long(p):

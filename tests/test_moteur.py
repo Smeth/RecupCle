@@ -254,6 +254,8 @@ class Copie(Base):
             s = (genre, source)
             self.assertEqual(m.risque_destination(s, ailleurs, disque(True)), "interdit")
             self.assertEqual(m.risque_destination(s, ailleurs, disque(False)), "confirmer")
+            dur_usb = lecteurs.Disque(lettre, "", "NTFS", 0, 0, False, True)
+            self.assertEqual(m.risque_destination(s, ailleurs, [dur_usb]), "interdit")
             self.assertIsNone(m.risque_destination(s, ailleurs, []))             # copie sur le disque de Windows
             self.assertEqual(m.risque_destination(s, os.path.join(source, "x"), []), "interdit")
         if os.name == "nt":

@@ -409,7 +409,7 @@ def diagnostiquer(l):
         return None, Diagnostic("", "Ce disque est chiffré par BitLocker. Déverrouille-le dans Windows avec son mot de passe "
                                 "ou sa clé de récupération, puis recommence.")
     return None, Diagnostic("", "Aucun format connu n'a été retrouvé, même dans les copies de secours. Essaie l'analyse "
-                            "« Fichiers supprimés ou clé formatée ».")
+                            "« J'ai supprimé des fichiers ou formaté ».")
 
 
 def explorer(l, prog=moteur._rien, annule=lambda: False):
