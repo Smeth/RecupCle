@@ -4,6 +4,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ICI = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.dirname(ICI), ICI]
@@ -124,6 +125,33 @@ class Lecture(unittest.TestCase):
         self.assertFalse(v._assembler([(0, [(10, 4)], 12, 12, 0), (8, [(30, 4)], 0, 0, 0)])[3])
         self.assertEqual(v._assembler([(4, [(30, 8)], 0, 0, 0), (0, [(10, 4)], 11, 9, 0)]),
                          (((10, 4), (30, 5), (None, 2)), 11, 0, True))
+
+    def test_contenus_deplaces(self):
+        """Clé défaillante : les noms sont là, les contenus sont ailleurs sur le disque."""
+        docs = {f"d{i}.docx": fc.docx(9000 + 5000 * i, i) for i in range(4)}
+        G, img, noms = 4096, bytearray(1 << 20), []
+        ailleurs = dict(zip(docs, (100, 110, 120, 60)))        # d3 est bien à sa place, d2 a disparu
+        for i, (n, d) in enumerate(docs.items()):
+            if n != "d2.docx":
+                img[ailleurs[n] * G:ailleurs[n] * G + len(d)] = d
+            noms.append((True, ("Dossier", n), len(d), 1.7e9, ("morceaux", (((30 + 10 * i) * G, len(d)),)), m.PROBABLE))
+        x = fc.pdf()
+        img[200 * G:200 * G + len(x)] = x
+        noms.append((False, ("vieux.pdf",), len(x), None, ("morceaux", ((200 * G, len(x)),)), m.PROBABLE))
+        v = s.VolumeNtfs.__new__(s.VolumeNtfs)
+        v.toutes = lambda _p, _a, supprimes=False: iter([n for n in noms if n[0] or supprimes])
+        l = Memoire(bytes(img))
+        with mock.patch.object(s, "diagnostiquer", lambda _l: (v, s.Diagnostic("NTFS", "bon"))):
+            r, diag = s.explorer(l)
+            complet = {e.chemin for e in s.analyse_complete(l)}
+        etats = {e.chemin: e.etat for e in r}
+        self.assertEqual(etats, {"Dossier/d0.docx": m.BON, "Dossier/d1.docx": m.BON, "Dossier/d2.docx": m.ABIME,
+                                 "Dossier/d3.docx": m.PROBABLE, "Fichiers supprimés/vieux.pdf": m.BON})
+        for e in r:
+            if e.ext == "docx" and e.etat != m.ABIME:
+                self.assertEqual(m.lire_source(l, e.source, 0, e.taille), docs[e.chemin[8:]])
+        self.assertIn("défaillante", diag.message)
+        self.assertEqual(complet, {"Dossier/d0.docx", "Dossier/d1.docx", "Dossier/d3.docx", "vieux.pdf"})
 
     def test_non_reconnu(self):
         for img in (bytes(1 << 20), os.urandom(1 << 20), b"", bytes(3) + b"-FVE-FS-" + bytes(8000)):

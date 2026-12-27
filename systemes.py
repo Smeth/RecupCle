@@ -297,13 +297,17 @@ class VolumeNtfs:
                     i += 1
 
     def fichiers(self, prog, annule):
+        return (x for utilise, *x in self.toutes(prog, annule) if utilise)
+
+    def toutes(self, prog, annule, supprimes=False):
+        """Comme « fichiers », précédé de True (présent) ou False (supprimé, seulement si demandé)."""
         nb, fiches, suites, dossiers = max(1, self.mft_taille // self.r), {}, {}, {}
         for n, (i, e) in enumerate(self._fiches()):
             if n % 500 == 0:
                 if annule():
                     raise Annule
                 prog(min(1, i / nb), f"Lecture de la table des fichiers ({i}/{nb})")
-            if not e["utilise"]:
+            if not e["utilise"] and not supprimes:
                 continue
             if e["suite"]:
                 s = suites.setdefault(e["base"], {"donnees": [], "noms": [], "resident": None})
@@ -324,7 +328,8 @@ class VolumeNtfs:
             pile = []
             while i not in chemins:
                 d = dossiers.get(i)
-                x = nom(i, d) if d and (not seq or d["seq"] == seq) else None
+                # la suppression d'un dossier ajoute 1 à son numéro d'ordre
+                x = nom(i, d) if d and (not seq or d["seq"] - (not d["utilise"]) == seq) else None
                 if not x or i in (p for p, _ in pile):
                     perdus[0] += 1
                     base = (f"Dossier {perdus[0]} (nom perdu)",)
@@ -365,7 +370,7 @@ class VolumeNtfs:
                 continue                         # simple lien vers un autre fichier
             if raison:
                 source, etat = ("impossible", raison), NON_LU
-            yield chemin, taille, e["date"], source, etat
+            yield e["utilise"], chemin, taille, e["date"], source, etat
 
     def secours(self, pos):
         return ((0, self.l.lire(pos, self.secteur)),)
@@ -412,6 +417,67 @@ def diagnostiquer(l):
                             "« J'ai supprimé des fichiers ou formaté ».")
 
 
+def _mauvais_contenu(l, e) -> bool:
+    """Le début du fichier est-il d'un autre type que son nom ? Faux si on ne sait pas le dire."""
+    f = moteur.famille(e.ext)
+    if not f or not e.taille or e.source[0] == "impossible":
+        return False
+    reel = moteur.signature(moteur.lire_source(l, e.source, 0, 16))
+    return reel != f and {reel, f} not in ({"jpg", "png"}, {"doc", "zip"})
+
+
+def _debut(e):
+    """Position sur le disque d'un fichier d'un seul tenant, sinon None."""
+    genre, v = e.source
+    return v if genre == "brut" else v[0][0] if genre == "morceaux" and len(v) == 1 else None
+
+
+def nommer(l, v, elements, prog=moteur._rien, annule=lambda: False):
+    """Rend leur nom aux fichiers reconnus à leur contenu, d'après la table NTFS (fichiers supprimés compris).
+
+    Un nom est rendu si l'emplacement et la taille concordent, ou si cette taille exacte est unique des deux côtés.
+    """
+    if not isinstance(v, VolumeNtfs):
+        return elements
+    places, tailles = {}, {}
+    for utilise, chemin, taille, date, source, _ in v.toutes(prog, annule, True):
+        if source[0] != "morceaux" or not taille:
+            continue
+        fiche = (utilise, chemin, taille, date)
+        tailles.setdefault(taille, []).append(fiche)
+        if len(source[1]) == 1:
+            places.setdefault(source[1][0][0], []).append(fiche)
+    anonymes = [e for e in elements if e.chemin.startswith("Fichiers sans nom/")]
+    nb = {}
+    for e in anonymes:
+        nb[e.taille] = nb.get(e.taille, 0) + 1
+
+    def meme_type(e, fiche):
+        x = moteur.extension(fiche[1][-1])
+        return x == e.ext or moteur.famille(x) == moteur.famille(e.ext) is not None
+
+    for e in anonymes:
+        ole = moteur.famille(e.ext) == "doc"     # taille connue à quelques secteurs près
+        ici = [f for f in places.get(e.source[1], ()) if meme_type(e, f)
+               and (f[2] == e.taille or ole and 0 <= f[2] - e.taille < 8192)]
+        if not ici and not ole and e.taille > 4096 and nb[e.taille] == 1:
+            ici = [f for f in tailles.get(e.taille, ()) if meme_type(e, f)]
+            if len({f[1][-1].lower() for f in ici}) != 1:
+                continue
+        if not ici:
+            continue
+        utilise, chemin, e.taille, e.date = max(ici, key=lambda f: f[0])
+        e.chemin = moteur.chemin_propre(chemin)
+        e.origine = "Présent (NTFS)" if utilise else "Fichier supprimé"
+        e.suspect = moteur.est_programme(chemin[-1], b"")
+    return elements
+
+
+def analyse_complete(l, prog=moteur._rien, annule=lambda: False):
+    """Analyse secteur par secteur, avec les noms encore connus de NTFS."""
+    return nommer(l, diagnostiquer(l)[0], moteur.analyse_profonde(l, prog, annule), prog, annule)
+
+
 def explorer(l, prog=moteur._rien, annule=lambda: False):
     """Liste les fichiers présents, avec noms et dossiers : (éléments, Diagnostic)."""
     prog(None, "Examen du disque")
@@ -425,5 +491,31 @@ def explorer(l, prog=moteur._rien, annule=lambda: False):
         suspect = nom.lower() == "autorun.inf" or (len(parties) == 1 and ext in PIEGES)
         res.append(Element(moteur.chemin_propre(parties) or "Fichier sans nom", taille, etat, f"Présent ({v.nom})",
                            source, date, suspect))
+    verifiables = [e for e in res if e.taille and moteur.famille(e.ext) and e.source[0] != "impossible"][:2000]
+    faux = []
+    for i, e in enumerate(verifiables):
+        if i % 50 == 0:
+            if annule():
+                raise Annule
+            prog(None, f"Contrôle des contenus ({i}/{len(verifiables)})")
+        if _mauvais_contenu(l, e):
+            e.etat = ABIME
+            faux.append(e)
+    if len(faux) >= 3 and len(faux) * 10 >= len(verifiables):
+        # Les noms sont là mais les contenus sont ailleurs : on cherche aussi les fichiers à leur contenu.
+        bons = {_debut(e) for e in res if e.etat != ABIME} - {None}
+        noms = {e.chemin.lower(): e for e in faux}
+        for e in nommer(l, v, moteur.analyse_profonde(l, prog, annule), prog, annule):
+            if e.source[1] in bons:
+                continue                         # déjà dans la liste, à sa place
+            ancien = noms.get(e.chemin.lower())
+            if ancien and ancien.taille == e.taille and ancien in res:
+                res.remove(ancien)               # le vrai contenu remplace le faux
+            elif not e.chemin.startswith("Fichiers sans nom/"):
+                e.chemin = "Fichiers supprimés/" + e.chemin
+            res.append(e)
+        diag = Diagnostic(diag.systeme, f"{len(faux)} fichiers ont un nom, mais leur contenu ne correspond pas : la mémoire "
+                          "de ce disque est défaillante. Ne lance ni réparation de Windows ni formatage. Récupère ce qui "
+                          "est bon, puis n'utilise plus ce disque.")
     prog(1, "Analyse terminée")
     return res, diag

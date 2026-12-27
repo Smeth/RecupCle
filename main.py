@@ -345,8 +345,8 @@ class Fenetre(QMainWindow):
                                     "La clé semble vide, un virus est passé, ou Windows a créé un dossier FOUND.000. Rapide.")
         self.r_profond = self._choix(v, "J'ai supprimé des fichiers ou formaté",
                                      "Lit tout le disque à la recherche des fichiers effacés. Plus long.")
-        self.r_raw = self._choix(v, "Windows demande de formater le disque",
-                                 "Disque RAW ou illisible. Retrouve les fichiers avec leurs noms et leurs dossiers.")
+        self.r_raw = self._choix(v, "Windows demande de formater, ou mes fichiers ne s'ouvrent plus",
+                                 "Disque RAW, illisible ou abîmé. Retrouve les fichiers avec leurs noms et leurs dossiers.")
         self.g_type = QButtonGroup(self)
         for r in (self.r_rapide, self.r_profond, self.r_raw):
             self.g_type.addButton(r)
@@ -507,7 +507,7 @@ class Fenetre(QMainWindow):
     # ---- source
     def reprendre(self, lettre, action=""):
         """Reprend l'action demandée avant la relance en administrateur."""
-        if self.choisie == ("disque", lettre) and lecteurs.est_admin():
+        if self.choisie == ("disque", lettre) and (lecteurs.est_admin() or lisible(lettre)):
             if action == "--raw":
                 self.r_raw.setChecked(True)
             self.creer_image() if action == "--image" else self.analyser()
@@ -712,7 +712,7 @@ class Fenetre(QMainWindow):
 
     def _admin_ok(self, lettre, *options):
         """True si la clé peut être lue directement ; sinon propose de relancer l'application."""
-        if lecteurs.est_admin():
+        if lecteurs.est_admin() or lisible(lettre):
             return True
         if QMessageBox.question(self, "Droits administrateur",
                                 "Pour lire toute la clé, Windows demande les droits administrateur.\n\n"
@@ -790,7 +790,7 @@ class Fenetre(QMainWindow):
         def travail(p, a):
             l = ouvrir(s)
             try:
-                r = systemes.explorer(l, p, a) if raw else (moteur.analyse_profonde(l, p, a), None)
+                r = systemes.explorer(l, p, a) if raw else (systemes.analyse_complete(l, p, a), None)
                 return *r, l.illisibles
             finally:
                 l.fermer()
@@ -1105,6 +1105,15 @@ class Fenetre(QMainWindow):
 def ouvrir(source):
     genre, chemin = source
     return moteur.LecteurVolume(chemin) if genre == "disque" else moteur.LecteurFichier(chemin)
+
+
+def lisible(lettre):
+    """Windows laisse souvent lire une clé USB directement, sans droits administrateur."""
+    try:
+        moteur.LecteurVolume(lettre).fermer()
+        return True
+    except (moteur.ErreurRecup, OSError):
+        return False
 
 
 def icone():

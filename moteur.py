@@ -754,7 +754,12 @@ def analyse_rapide(dossier: str, prog=_rien, annule=lambda: False) -> list[Eleme
                          if e.is_dir() and re.fullmatch(r"FOUND\.\d{3}", e.name, re.I))
     res = []
     for f in trouves:
-        lot = analyser_chk(f, prog, annule)
+        try:
+            lot = analyser_chk(f, prog, annule)
+        except PermissionError as err:
+            raise ErreurRecup(f"Windows protège le dossier {os.path.basename(f)}, créé par sa réparation. Choisis plutôt "
+                              "« Windows demande de formater, ou mes fichiers ne s'ouvrent plus » : cette analyse le lit "
+                              "directement.") from err
         if len(trouves) > 1:
             for e in lot:
                 e.chemin = os.path.basename(f) + "/" + e.chemin

@@ -15,8 +15,8 @@ Pour obtenir un programme autonome, lance `creer_exe.bat` : il crée `dist\Recup
 
 - **Mes fichiers ont disparu ou sont cachés** : fichiers `.CHK` d'un dossier `FOUND.000`, fichiers masqués ou rangés dans des dossiers aux noms invisibles.
 - **J'ai supprimé des fichiers ou formaté** : lit toute la clé. Windows demande les droits administrateur.
-- **Windows demande de formater le disque** (RAW) : Windows demande de formater le disque. Relit directement les dossiers FAT, exFAT ou NTFS,
-  avec les noms. Demande aussi les droits administrateur.
+- **Windows demande de formater, ou mes fichiers ne s'ouvrent plus** : Windows demande de formater le disque. Relit directement les dossiers FAT, exFAT ou NTFS,
+  avec les noms. Si les contenus ne correspondent plus aux noms (mémoire défaillante), les cherche sur tout le disque.
 
 ## Clé lente ou qui se déconnecte
 
@@ -27,7 +27,7 @@ les zones illisibles sont réessayées à la fin. Windows demande les droits adm
 ## Disque RAW
 
 1. **Ne formate pas le disque**, même si Windows le propose. Si le disque est lent ou se déconnecte, crée d'abord une image.
-2. Choisis « Windows demande de formater le disque » et récupère tes fichiers sur le PC.
+2. Choisis « Windows demande de formater, ou mes fichiers ne s'ouvrent plus » et récupère tes fichiers sur le PC.
 3. Si l'application propose « Réparer le disque… », elle peut remettre le secteur de démarrage à partir de sa copie de
    secours (FAT32, exFAT, NTFS). Les secteurs d'origine sont d'abord gardés sur le PC.
 
@@ -41,7 +41,8 @@ Non pris en charge : fichiers compressés ou chiffrés par NTFS, disques BitLock
 | Fichiers `.CHK` d'une clé FAT32 | Oui | Oui, sauf les dossiers principaux |
 | Fichier supprimé, clé FAT32 | Oui, s'il n'a pas été écrasé | Oui le plus souvent |
 | Formatage rapide d'une clé FAT32 | Oui, s'il n'a pas été écrasé | Oui dans les sous-dossiers |
-| Clé exFAT ou NTFS | Types reconnus seulement | Non |
+| Clé NTFS | Types reconnus seulement | Souvent, si la table des fichiers les garde |
+| Clé exFAT | Types reconnus seulement | Non |
 | Formatage complet | Non | Non |
 
 Types reconnus sans leur nom : Word, Excel, PowerPoint, LibreOffice, PDF, ZIP, 7z, JPG, PNG, GIF, WebP, MP4, MOV, AVI, WAV, MP3.

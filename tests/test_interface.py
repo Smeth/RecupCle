@@ -28,7 +28,7 @@ class Interface(unittest.TestCase):
     def setUp(self):
         cle = lecteurs.Disque("E:", "CLE", "FAT32", 100, 50, True)
         for cible, nom, valeur in ((lecteurs, "disques", lambda: [cle]), (lecteurs, "est_admin", lambda: True),
-                                   (lecteurs, "lettres", lambda: 1), (QMessageBox, "warning", mock.Mock())):
+                                   (lecteurs, "lettres", lambda: 1), (main, "lisible", lambda _l: False), (QMessageBox, "warning", mock.Mock())):
             p = mock.patch.object(cible, nom, valeur)
             p.start()
             self.addCleanup(p.stop)
