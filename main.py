@@ -1,6 +1,7 @@
 """RécupClé : interface graphique (PySide6)."""
 import os
 import sys
+import time
 import traceback
 
 from PySide6.QtCore import QStandardPaths, Qt, QThread, QTimer, QUrl, Signal
@@ -71,6 +72,11 @@ def taille_lisible(n):
         n /= 1024
 
 
+def date_lisible(d):
+    t = time.localtime(d)
+    return f"{t.tm_mday:02d}/{t.tm_mon:02d}/{t.tm_year}"
+
+
 def nombre(n, mot):
     return f"{n:,} {mot}{'s' if n > 1 else ''}".replace(",", "\u202f")
 
@@ -109,16 +115,19 @@ class Tache(QThread):
 
 
 class Ligne(QTreeWidgetItem):
-    """Trie la colonne « Taille » par valeur et place les dossiers en premier."""
+    """Ligne triée par ses valeurs réelles (taille, date), les dossiers en premier."""
+
+    def __init__(self, textes, taille=0, date=0):
+        super().__init__(textes)
+        t = [x.lower() for x in textes] + [""] * (5 - len(textes))
+        self.dossier = len(textes) == 1
+        self.cles = (t[0], taille, t[2], date, t[4])
 
     def __lt__(self, autre):
+        if self.dossier != autre.dossier:
+            return self.dossier
         c = self.treeWidget().sortColumn() if self.treeWidget() else 0
-        a, b = self.data(0, Qt.UserRole) is None, autre.data(0, Qt.UserRole) is None
-        if a != b:
-            return a
-        if c == 1:
-            return (self.data(1, Qt.UserRole) or 0) < (autre.data(1, Qt.UserRole) or 0)
-        return self.text(c).lower() < autre.text(c).lower()
+        return self.cles[c] < autre.cles[c]
 
 
 class Fenetre(QMainWindow):
@@ -128,6 +137,9 @@ class Fenetre(QMainWindow):
         self.resize(1080, 780)
         self.setMinimumSize(820, 640)
         self.elements, self.feuilles, self.tache = [], [], None
+        self.dossiers = {}                       # chemin : ligne de l'arbre
+        self.masques = set()                     # numéros des fichiers cachés par la recherche ou le filtre
+        self.en_analyse = False
         self.source = None                       # source des résultats affichés : (genre, chemin)
 
         page = QWidget()
@@ -250,6 +262,14 @@ class Fenetre(QMainWindow):
         if lettre:
             self.r_profond.setChecked(True)
 
+    def reprendre(self, lettre):
+        """Lance l'analyse demandée avant la relance en administrateur."""
+        if self.liste.currentData() == ("disque", lettre) and lecteurs.est_admin():
+            self.analyser()
+        else:
+            self.vide.setText(f"La clé {lettre} n'est plus accessible. Rebranche-la, clique sur « Actualiser », "
+                              "puis sur « Analyser ».")
+
     # ---- construction
     def _texte(self, t, nom):
         l = QLabel(t)
@@ -343,6 +363,13 @@ class Fenetre(QMainWindow):
         self._occuper(True)
         t.start()
 
+    def _lancer_analyse(self, travail, suite):
+        """Cache les anciens résultats ; ils reviennent si l'analyse est annulée ou échoue."""
+        self.en_analyse = True
+        self.vide.setText("Analyse en cours…")
+        self.pile.setCurrentIndex(0)
+        self._lancer(travail, suite)
+
     def _occuper(self, oui):
         self.zone_prog.setVisible(oui)
         self.b_annuler.setEnabled(True)
@@ -359,6 +386,10 @@ class Fenetre(QMainWindow):
         if t:
             t.wait()
             t.deleteLater()
+        if self.en_analyse:
+            self.en_analyse = False
+            self.vide.setText("L'analyse n'est pas allée au bout. Clique sur « Analyser » pour recommencer.")
+            self.pile.setCurrentIndex(1 if self.elements else 0)
         self._occuper(False)
 
     def _progres(self, part, texte):
@@ -391,7 +422,7 @@ class Fenetre(QMainWindow):
         genre, chemin = s
         if self.r_rapide.isChecked():
             racine = chemin + "\\" if genre == "disque" else chemin
-            self._lancer(lambda p, a: moteur.analyse_rapide(racine, p, a), lambda r: self._resultats(r, s, False))
+            self._lancer_analyse(lambda p, a: moteur.analyse_rapide(racine, p, a), lambda r: self._resultats(r, s, False))
             return
         if genre == "disque" and not lecteurs.est_admin():
             if QMessageBox.question(self, "Droits administrateur",
@@ -410,7 +441,7 @@ class Fenetre(QMainWindow):
             finally:
                 l.fermer()
 
-        self._lancer(travail, lambda r: self._resultats(r[0], s, True, r[1]))
+        self._lancer_analyse(travail, lambda r: self._resultats(r[0], s, True, r[1]))
 
     def _resultats(self, elements, source, profond, illisibles=0):
         self.source = source
@@ -433,43 +464,50 @@ class Fenetre(QMainWindow):
             QMessageBox.warning(self, "À savoir", "\n\n".join(notes))
 
     def montrer(self, elements):
-        self.elements, self.feuilles = elements, []
+        self.elements, self.feuilles, self.masques = elements, [], set()
         a = self.arbre
         a.blockSignals(True)
         a.setUpdatesEnabled(False)
         a.setSortingEnabled(False)
         a.clear()
-        dossiers = {"": a.invisibleRootItem()}
+        # L'arbre est construit à part puis ajouté d'un bloc : bien plus rapide avec des milliers de fichiers.
+        premiers, dossiers = [], {}
+        self.dossiers = dossiers
 
-        def dossier(ch):
+        def ranger(it, ch):
+            if not ch:
+                premiers.append(it)
+                return
             if ch not in dossiers:
                 parent, _, nom = ch.rpartition("/")
-                it = Ligne([nom])
-                it.setFlags(it.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsAutoTristate)
-                it.setCheckState(0, Qt.Unchecked)
-                dossier(parent).addChild(it)
-                dossiers[ch] = it
-            return dossiers[ch]
+                d = dossiers[ch] = Ligne([nom])
+                d.setFlags(d.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsAutoTristate)
+                d.setCheckState(0, Qt.Unchecked)
+                ranger(d, parent)
+            dossiers[ch].addChild(it)
 
-        import datetime
-        for i, e in enumerate(elements):
+        # Valeurs communes à toutes les lignes, préparées une seule fois.
+        options = (Ligne([""]).flags() | Qt.ItemIsUserCheckable) & ~Qt.ItemIsAutoTristate
+        droite = Qt.AlignRight | Qt.AlignVCenter
+        couleurs = {k: QColor(c) for k, c in COULEURS.items()}
+        rouge, clair = QColor("#ec8f80"), QColor("#e6ebe9")
+        for e in elements:
             parent, _, nom = e.chemin.rpartition("/")
             etat = "Suspect" if e.suspect else e.etat
-            date = datetime.datetime.fromtimestamp(e.date).strftime("%d/%m/%Y") if e.date else ""
-            it = Ligne([nom, taille_lisible(e.taille), etat, date, e.origine])
-            it.setData(0, Qt.UserRole, i)
-            it.setData(1, Qt.UserRole, float(e.taille))
-            it.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
-            it.setForeground(2, QColor("#ec8f80" if e.suspect else COULEURS.get(e.etat, "#e6ebe9")))
+            date = date_lisible(e.date) if e.date else ""
+            it = Ligne([nom, taille_lisible(e.taille), etat, date, e.origine], e.taille, e.date or 0)
+            it.setTextAlignment(1, droite)
+            it.setForeground(2, rouge if e.suspect else couleurs.get(e.etat, clair))
             it.setToolTip(0, e.chemin)
             it.setToolTip(2, "Programme ou raccourci, souvent utilisé par les virus de clé USB." if e.suspect
                           else AIDE_ETAT.get(e.etat, ""))
-            it.setFlags((it.flags() | Qt.ItemIsUserCheckable) & ~Qt.ItemIsAutoTristate)
+            it.setFlags(options)
             it.setCheckState(0, Qt.Checked if e.coche else Qt.Unchecked)
-            dossier(parent).addChild(it)
+            ranger(it, parent)
             self.feuilles.append(it)
-        a.setSortingEnabled(True)
-        a.sortByColumn(0, Qt.AscendingOrder)
+        a.addTopLevelItems(premiers)
+        a.header().setSortIndicator(0, Qt.AscendingOrder)
+        a.setSortingEnabled(True)                # trie selon l'indicateur
         if len(elements) < 300:
             a.expandAll()
         else:
@@ -489,44 +527,50 @@ class Fenetre(QMainWindow):
     def filtrer(self):
         mot, ext = self.recherche.text().lower().strip(), self.filtre.currentData()
         self.arbre.setUpdatesEnabled(False)
-        visibles = set()
-        for it, e in zip(self.feuilles, self.elements):
-            cache = bool((mot and mot not in e.chemin.lower()) or (ext and e.ext != ext))
-            it.setHidden(cache)
-            if not cache:
-                p = it.parent()
-                while p and id(p) not in visibles:
-                    visibles.add(id(p))
-                    p = p.parent()
-
-        def parcourir(p):
-            for i in range(p.childCount()):
-                c = p.child(i)
-                if c.data(0, Qt.UserRole) is None:
-                    c.setHidden(id(c) not in visibles)
-                    parcourir(c)
-        parcourir(self.arbre.invisibleRootItem())
-        self.arbre.setUpdatesEnabled(True)
+        masques, visibles = set(), set()
+        for i, e in enumerate(self.elements):
+            if (mot and mot not in e.chemin.lower()) or (ext and e.ext != ext):
+                masques.add(i)
+            else:
+                ch = e.chemin.rpartition("/")[0]
+                while ch and ch not in visibles:
+                    visibles.add(ch)
+                    ch = ch.rpartition("/")[0]
+        for i in masques ^ self.masques:         # seulement les lignes qui changent
+            self.feuilles[i].setHidden(i in masques)
+        self.masques = masques
+        for ch, it in self.dossiers.items():
+            it.setHidden(ch not in visibles)
         if mot:
             self.arbre.expandAll()
+        self.arbre.setUpdatesEnabled(True)
+        self._maj_selection()
 
     def cocher(self, oui):
         """Agit sur les fichiers affichés ; « Tout cocher » laisse de côté suspects et fichiers perdus."""
-        self.arbre.blockSignals(True)
-        for it, e in zip(self.feuilles, self.elements):
-            if not it.isHidden():
+        modele = self.arbre.model()              # sans cela, chaque case recalcule tout son dossier
+        modele.blockSignals(True)
+        for i, (it, e) in enumerate(zip(self.feuilles, self.elements)):
+            if i not in self.masques:
                 it.setCheckState(0, Qt.Checked if oui and e.coche else Qt.Unchecked)
-        self.arbre.blockSignals(False)
+        modele.blockSignals(False)
         self.arbre.viewport().update()
         self._maj_selection()
 
     def selection(self):
-        return [e for it, e in zip(self.feuilles, self.elements) if it.checkState(0) == Qt.Checked]
+        """Fichiers cochés et affichés : on ne récupère jamais un fichier caché par le filtre."""
+        return [e for i, (it, e) in enumerate(zip(self.feuilles, self.elements))
+                if i not in self.masques and it.checkState(0) == Qt.Checked]
 
     def _maj_selection(self):
-        s, libre = self.selection(), self.tache is None
-        self.resume.setText(f"{nombre(len(self.elements), 'fichier')} trouvé{'s' if len(self.elements) > 1 else ''}"
-                            if self.elements else "Résultats")
+        s, libre = [] if self.en_analyse else self.selection(), self.tache is None
+        t = "Résultats"
+        if self.elements and not self.en_analyse:
+            t = f"{nombre(len(self.elements), 'fichier')} trouvé{'s' if len(self.elements) > 1 else ''}"
+            if self.masques:
+                t += f", {nombre(len(self.elements) - len(self.masques), 'affiché')}"
+        self.resume.setText(t)
+        self.b_recup.setToolTip("Seuls les fichiers cochés et affichés sont récupérés." if self.masques else "")
         self.b_recup.setText(f"Récupérer {nombre(len(s), 'fichier')} ({taille_lisible(sum(e.taille for e in s))})"
                              if s else "Récupérer")
         self.b_recup.setEnabled(libre and bool(s))
@@ -608,6 +652,8 @@ def main():
     lettre = a[a.index("--cle") + 1] if "--cle" in a[:-1] else None
     f = Fenetre(lettre)
     f.show()
+    if lettre:
+        QTimer.singleShot(0, lambda: f.reprendre(lettre))
     sys.exit(app.exec())
 
 
