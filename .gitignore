@@ -1,0 +1,17 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# PyInstaller (creer_exe.bat)
+build/
+dist/
+*.spec
+
+# Images de clés : volumineuses et privées
+*.img
+*.dd
+*.raw
+
+# Fichiers générés par une extension VS Code
+.github/modernize/
